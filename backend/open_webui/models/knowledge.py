@@ -49,8 +49,8 @@ class Knowledge(Base):
     name = Column(Text)
     description = Column(Text)
 
-    meta = Column(JSON, nullable=True)
-    access_control = Column(JSON, nullable=True)  # Controls data access levels.
+    meta = Column(JSONField, nullable=True)
+    access_control = Column(JSONField, nullable=True)  # Controls data access levels.
     # Defines access control rules for this entry.
     # - `None`: Public access, available to all users with the "user" role.
     # - `{}`: Private access, restricted exclusively to the owner.

@@ -21,7 +21,7 @@ class Tag(Base):
     id = Column(String)
     name = Column(String)
     user_id = Column(String)
-    meta = Column(JSON, nullable=True)
+    meta = Column(JSONField, nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint("id", "user_id", name="pk_id_user_id"),

@@ -20,6 +20,17 @@ def patch_oracle_type_compiler():
     """
     try:
         from sqlalchemy.dialects.oracle import base as oracle_base
+        from sqlalchemy.dialects.oracle import oracledb as oracle_oracledb
+        import json
+
+        # Add JSON serializer/deserializer to Oracle dialect (required for JSONField)
+        if not hasattr(oracle_oracledb.OracleDialect_oracledb, '_json_deserializer'):
+            oracle_oracledb.OracleDialect_oracledb._json_deserializer = json.loads
+            log.info("✓ Added _json_deserializer to Oracle dialect")
+
+        if not hasattr(oracle_oracledb.OracleDialect_oracledb, '_json_serializer'):
+            oracle_oracledb.OracleDialect_oracledb._json_serializer = json.dumps
+            log.info("✓ Added _json_serializer to Oracle dialect")
 
         # 원본 메서드 저장
         original_visit_VARCHAR = oracle_base.OracleTypeCompiler.visit_VARCHAR

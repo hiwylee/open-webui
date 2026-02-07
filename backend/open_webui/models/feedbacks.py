@@ -24,9 +24,9 @@ class Feedback(Base):
     user_id = Column(Text)
     version = Column(BigInteger, default=0)
     type = Column(Text)
-    data = Column(JSON, nullable=True)
-    meta = Column(JSON, nullable=True)
-    snapshot = Column(JSON, nullable=True)
+    data = Column(JSONField, nullable=True)
+    meta = Column(JSONField, nullable=True)
+    snapshot = Column(JSONField, nullable=True)
     created_at = Column(BigInteger)
     updated_at = Column(BigInteger)
 
