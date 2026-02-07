@@ -23,6 +23,7 @@ from sqlalchemy import (
     cast,
     or_,
 )
+from sqlalchemy.sql import quoted_name
 
 
 log = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ log = logging.getLogger(__name__)
 
 
 class Group(Base):
-    __tablename__ = "group"
+    __tablename__ = quoted_name("group", True)  # Oracle reserved word
 
     id = Column(Text, unique=True, primary_key=True)
     user_id = Column(Text)
@@ -41,10 +42,10 @@ class Group(Base):
     name = Column(Text)
     description = Column(Text)
 
-    data = Column(JSON, nullable=True)
-    meta = Column(JSON, nullable=True)
+    data = Column(JSONField, nullable=True)
+    meta = Column(JSONField, nullable=True)
 
-    permissions = Column(JSON, nullable=True)
+    permissions = Column(JSONField, nullable=True)
 
     created_at = Column(BigInteger)
     updated_at = Column(BigInteger)
