@@ -16,6 +16,10 @@ __pycache__/
 *$py.class
 .nvmrc
 CLAUDE.md
+
+# Development directory (documents, tests, local configs)
+.dev/
+
 # C extensions
 *.so
 

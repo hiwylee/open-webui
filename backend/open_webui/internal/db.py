@@ -16,6 +16,7 @@ from open_webui.env import (
     DATABASE_ENABLE_SQLITE_WAL,
     DATABASE_ENABLE_SESSION_SHARING,
     ENABLE_DB_MIGRATIONS,
+    DATABASE_TYPE,
 )
 from peewee_migrate import Router
 from sqlalchemy import Dialect, create_engine, MetaData, event, types
@@ -83,8 +84,73 @@ if ENABLE_DB_MIGRATIONS:
 
 SQLALCHEMY_DATABASE_URL = DATABASE_URL
 
+# Handle Oracle with Wallet (Autonomous Database)
+if DATABASE_TYPE and "oracle" in DATABASE_TYPE.lower():
+    oracle_use_wallet = os.environ.get("ORACLE_DB_USE_WALLET", "").lower() == "true"
+
+    if oracle_use_wallet:
+        log.info("Configuring Oracle connection with wallet for Metadata DB")
+
+        oracle_user = os.environ.get("DATABASE_USER") or os.environ.get("ORACLE_DB_USER")
+        oracle_password = os.environ.get("DATABASE_PASSWORD") or os.environ.get("ORACLE_DB_PASSWORD")
+        oracle_dsn = os.environ.get("ORACLE_DB_DSN", "")
+        oracle_wallet_dir = os.environ.get("ORACLE_WALLET_DIR", "")
+        oracle_wallet_password = os.environ.get("ORACLE_WALLET_PASSWORD", "")
+
+        if not all([oracle_user, oracle_password, oracle_dsn, oracle_wallet_dir]):
+            raise ValueError(
+                "Oracle Wallet configuration incomplete. Required: "
+                "DATABASE_USER (or ORACLE_DB_USER), DATABASE_PASSWORD (or ORACLE_DB_PASSWORD), "
+                "ORACLE_DB_DSN, ORACLE_WALLET_DIR"
+            )
+
+        # Create Oracle connection with wallet
+        def create_oracle_connection():
+            import oracledb
+
+            conn = oracledb.connect(
+                user=oracle_user,
+                password=oracle_password,
+                dsn=oracle_dsn,
+                config_dir=oracle_wallet_dir,
+                wallet_location=oracle_wallet_dir,
+                wallet_password=oracle_wallet_password if oracle_wallet_password else None,
+            )
+            return conn
+
+        # Use connection creator for Oracle with wallet
+        engine_params = {
+            "creator": create_oracle_connection,
+            "pool_pre_ping": True,
+        }
+
+        if isinstance(DATABASE_POOL_SIZE, int) and DATABASE_POOL_SIZE > 0:
+            engine_params.update({
+                "pool_size": DATABASE_POOL_SIZE,
+                "max_overflow": DATABASE_POOL_MAX_OVERFLOW,
+                "pool_timeout": DATABASE_POOL_TIMEOUT,
+                "pool_recycle": DATABASE_POOL_RECYCLE,
+                "poolclass": QueuePool,
+            })
+
+        # Use a dummy URL since we're using creator
+        engine = create_engine("oracle+oracledb://", **engine_params)
+
+        log.info(f"Oracle Metadata DB configured: user={oracle_user}, dsn={oracle_dsn}")
+
+        # Apply Oracle type compiler patching (step 1 - doesn't need Base)
+        try:
+            from open_webui.internal.oracle_compatibility import patch_oracle_type_compiler
+            patch_oracle_type_compiler()
+            log.info("✓ Oracle type compiler patched")
+        except Exception as e:
+            log.warning(f"Failed to patch Oracle type compiler: {e}")
+    else:
+        log.info("Oracle connection without wallet - using standard DATABASE_URL")
+        # Fall through to standard connection handling below
+
 # Handle SQLCipher URLs
-if SQLALCHEMY_DATABASE_URL.startswith("sqlite+sqlcipher://"):
+elif SQLALCHEMY_DATABASE_URL.startswith("sqlite+sqlcipher://"):
     database_password = os.environ.get("DATABASE_PASSWORD")
     if not database_password or database_password.strip() == "":
         raise ValueError(
@@ -124,7 +190,9 @@ elif "sqlite" in SQLALCHEMY_DATABASE_URL:
         cursor.close()
 
     event.listen(engine, "connect", on_connect)
-else:
+
+# For other databases (PostgreSQL, MySQL, Oracle without wallet, etc.)
+if 'engine' not in locals():
     if isinstance(DATABASE_POOL_SIZE, int):
         if DATABASE_POOL_SIZE > 0:
             engine = create_engine(
@@ -150,6 +218,20 @@ SessionLocal = sessionmaker(
 metadata_obj = MetaData(schema=DATABASE_SCHEMA)
 Base = declarative_base(metadata=metadata_obj)
 ScopedSession = scoped_session(SessionLocal)
+
+# Apply Oracle metadata fixes after Base is defined (step 2)
+# Note: This will only fix tables that have been imported so far
+# For complete coverage, call fix_metadata_for_oracle() again after all models are imported
+if DATABASE_TYPE and "oracle" in DATABASE_TYPE.lower():
+    try:
+        from open_webui.internal.oracle_compatibility import fix_metadata_for_oracle
+        fixed = fix_metadata_for_oracle(Base.metadata)
+        if fixed > 0:
+            log.info(f"✓ Oracle metadata fixed: {fixed} columns")
+        else:
+            log.debug("No columns to fix at this stage (models not yet imported)")
+    except Exception as e:
+        log.warning(f"Failed to fix Oracle metadata: {e}")
 
 
 def get_session():

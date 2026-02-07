@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from open_webui.internal.db import Base, JSONField, get_db, get_db_context
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, Column, String, Text, JSON
+from sqlalchemy.sql import quoted_name
 
 log = logging.getLogger(__name__)
 
@@ -15,7 +16,7 @@ log = logging.getLogger(__name__)
 
 
 class File(Base):
-    __tablename__ = "file"
+    __tablename__ = quoted_name("file", True)  # Oracle reserved word
     id = Column(String, primary_key=True, unique=True)
     user_id = Column(String)
     hash = Column(Text, nullable=True)
@@ -23,10 +24,10 @@ class File(Base):
     filename = Column(Text)
     path = Column(Text, nullable=True)
 
-    data = Column(JSON, nullable=True)
-    meta = Column(JSON, nullable=True)
+    data = Column(JSONField, nullable=True)
+    meta = Column(JSONField, nullable=True)
 
-    access_control = Column(JSON, nullable=True)
+    access_control = Column(JSONField, nullable=True)
 
     created_at = Column(BigInteger)
     updated_at = Column(BigInteger)

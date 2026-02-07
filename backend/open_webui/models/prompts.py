@@ -8,6 +8,7 @@ from open_webui.models.users import Users, UserResponse
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, Column, String, Text, JSON
+from sqlalchemy.sql import quoted_name
 
 from open_webui.utils.access_control import has_access
 
@@ -17,7 +18,7 @@ from open_webui.utils.access_control import has_access
 
 
 class Prompt(Base):
-    __tablename__ = "prompt"
+    __tablename__ = quoted_name("prompt", True)  # Oracle reserved word
 
     command = Column(String, primary_key=True)
     user_id = Column(String)
@@ -25,7 +26,7 @@ class Prompt(Base):
     content = Column(Text)
     timestamp = Column(BigInteger)
 
-    access_control = Column(JSON, nullable=True)  # Controls data access levels.
+    access_control = Column(JSONField, nullable=True)  # Controls data access levels.
     # Defines access control rules for this entry.
     # - `None`: Public access, available to all users with the "user" role.
     # - `{}`: Private access, restricted exclusively to the owner.

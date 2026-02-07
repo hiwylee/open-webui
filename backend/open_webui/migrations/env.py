@@ -1,9 +1,11 @@
 from logging.config import fileConfig
+import os
 
 from alembic import context
 from open_webui.models.auths import Auth
-from open_webui.env import DATABASE_URL, DATABASE_PASSWORD
+from open_webui.env import DATABASE_URL, DATABASE_PASSWORD, DATABASE_TYPE
 from sqlalchemy import engine_from_config, pool, create_engine
+from sqlalchemy.pool import QueuePool
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -62,8 +64,50 @@ def run_migrations_online() -> None:
     and associate a connection with the context.
 
     """
+    # Handle Oracle with Wallet (Autonomous Database)
+    if DATABASE_TYPE and "oracle" in DATABASE_TYPE.lower():
+        oracle_use_wallet = os.environ.get("ORACLE_DB_USE_WALLET", "").lower() == "true"
+
+        if oracle_use_wallet:
+            print("Configuring Alembic for Oracle with wallet")
+
+            oracle_user = os.environ.get("DATABASE_USER") or os.environ.get("ORACLE_DB_USER")
+            oracle_password = os.environ.get("DATABASE_PASSWORD") or os.environ.get("ORACLE_DB_PASSWORD")
+            oracle_dsn = os.environ.get("ORACLE_DB_DSN", "")
+            oracle_wallet_dir = os.environ.get("ORACLE_WALLET_DIR", "")
+            oracle_wallet_password = os.environ.get("ORACLE_WALLET_PASSWORD", "")
+
+            if not all([oracle_user, oracle_password, oracle_dsn, oracle_wallet_dir]):
+                raise ValueError(
+                    "Oracle Wallet configuration incomplete for Alembic. Required: "
+                    "DATABASE_USER, DATABASE_PASSWORD, ORACLE_DB_DSN, ORACLE_WALLET_DIR"
+                )
+
+            # Create Oracle connection with wallet
+            def create_oracle_connection():
+                import oracledb
+
+                conn = oracledb.connect(
+                    user=oracle_user,
+                    password=oracle_password,
+                    dsn=oracle_dsn,
+                    config_dir=oracle_wallet_dir,
+                    wallet_location=oracle_wallet_dir,
+                    wallet_password=oracle_wallet_password if oracle_wallet_password else None,
+                )
+                return conn
+
+            connectable = create_engine(
+                "oracle+oracledb://",
+                creator=create_oracle_connection,
+                poolclass=pool.NullPool,
+                echo=False,
+            )
+
+            print(f"Oracle migrations configured: user={oracle_user}, dsn={oracle_dsn}")
+
     # Handle SQLCipher URLs
-    if DB_URL and DB_URL.startswith("sqlite+sqlcipher://"):
+    elif DB_URL and DB_URL.startswith("sqlite+sqlcipher://"):
         if not DATABASE_PASSWORD or DATABASE_PASSWORD.strip() == "":
             raise ValueError(
                 "DATABASE_PASSWORD is required when using sqlite+sqlcipher:// URLs"
