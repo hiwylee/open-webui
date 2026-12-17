@@ -10,7 +10,7 @@ import markdown
 from bs4 import BeautifulSoup
 from open_webui.models.notifications import emit_changes
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, text_sort_key, get_async_db_context
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.pins import Pins, ResourcePin, delete_resource_pins
@@ -864,9 +864,9 @@ class NoteTable:
 
                 if order_by == 'name':
                     if direction == 'asc':
-                        stmt = stmt.order_by(Note.title.asc())
+                        stmt = stmt.order_by(text_sort_key(Note.title).asc(), Note.id.asc())
                     else:
-                        stmt = stmt.order_by(Note.title.desc())
+                        stmt = stmt.order_by(text_sort_key(Note.title).desc(), Note.id.asc())
                 elif order_by == 'created_at':
                     if direction == 'asc':
                         stmt = stmt.order_by(Note.created_at.asc())

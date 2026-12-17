@@ -6,7 +6,7 @@ from typing import Optional
 from open_webui.models.notifications import emit_changes
 from open_webui.env import FILE_CONTENT_SEARCH_MAX_CHARS
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, text_sort_key, JSONField, get_async_db_context
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.config import Config
 from open_webui.models.files import (
@@ -629,7 +629,7 @@ class KnowledgeTable:
                     is_asc = direction == 'asc'
 
                     if order_by == 'name':
-                        primary_sort = File.filename.asc() if is_asc else File.filename.desc()
+                        primary_sort = text_sort_key(File.filename).asc() if is_asc else text_sort_key(File.filename).desc()
                     elif order_by == 'created_at':
                         primary_sort = File.created_at.asc() if is_asc else File.created_at.desc()
                     elif order_by == 'updated_at':

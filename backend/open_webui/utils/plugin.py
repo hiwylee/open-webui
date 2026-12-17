@@ -548,9 +548,14 @@ def install_frontmatter_requirements(requirements: str):
 
         # Requirement URLs and pip exceptions may include credentials.
         log.info('Installing %d requirements', len(new_reqs))
-        subprocess.check_call(
-            [sys.executable, '-m', 'pip', 'install'] + PIP_OPTIONS + new_reqs + PIP_PACKAGE_INDEX_OPTIONS
-        )
+        try:
+            subprocess.check_call(
+                [sys.executable, '-m', 'pip', 'install'] + PIP_OPTIONS + new_reqs + PIP_PACKAGE_INDEX_OPTIONS,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError('Unable to install plugin requirements') from None
         _installed_requirements.update(new_reqs)
 
     else:

@@ -706,6 +706,7 @@ async def initialize_runtime_config(app: FastAPI):
                     app.state.oauth_client_manager.add_client(
                         f'mcp:{server_id}',
                         OAuthClientInformationFull(**oauth_client_info),
+                        connection=tool_server_connection,
                     )
                 except InvalidToken:
                     log.error(
@@ -2927,6 +2928,8 @@ async def register_client(request, client_id: str) -> bool:
 
     server_url = connection.get('url')
     auth_type = connection.get('auth_type', 'none')
+    if auth_type not in ('oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'):
+        return False
     oauth_scope = (connection.get('info') or {}).get('oauth_scope') or (connection.get('config') or {}).get(
         'oauth_scope'
     )
@@ -2983,7 +2986,7 @@ async def register_client(request, client_id: str) -> bool:
         return False
 
     try:
-        connections = await Config.get('tool_server.connections', []) or []
+        connections = list(tool_server_connections)
         connections[connection_idx] = {
             **connection,
             'info': {
@@ -2991,7 +2994,10 @@ async def register_client(request, client_id: str) -> bool:
                 'oauth_client_info': encrypt_data(oauth_client_info.model_dump(mode='json')),
             },
         }
-        await Config.upsert({'tool_server.connections': connections})
+        if not await Config.replace_if_unchanged('tool_server.connections', tool_server_connections, connections):
+            # Another worker may already have renewed this registration. The caller
+            # preflights the latest client again before redirecting the user.
+            return await oauth_client_manager.ensure_client_from_config(client_id) is not None
     except Exception as e:
         log.error('Failed to persist OAuth tool server configuration (%s)', type(e).__name__)
         return False
@@ -3000,9 +3006,10 @@ async def register_client(request, client_id: str) -> bool:
         oauth_client_info = OAuthClientInformationFull(
             **apply_connection_oauth_options(connection, oauth_client_info.model_dump(mode='json'))
         )
-        oauth_client_manager.remove_client(client_id)
-        oauth_client_manager.add_client(client_id, oauth_client_info)
+        oauth_client_manager.add_client(client_id, oauth_client_info, connection=connections[connection_idx])
     except Exception as e:
+        # Drop partially registered state so lazy loading uses the persisted settings.
+        oauth_client_manager.remove_client(client_id)
         log.error('Failed to activate updated OAuth client (%s)', type(e).__name__)
         return False
     log.info('Re-registered OAuth client %s for tool server', client_id)
@@ -3020,8 +3027,7 @@ async def oauth_client_authorize(
     if not ENABLE_TOOL_SERVERS:
         raise HTTPException(status_code=403, detail='Tool servers are disabled')
 
-    client = await oauth_client_manager.get_client(client_id)
-    client_info = await oauth_client_manager.get_client_info(client_id)
+    client, client_info = await oauth_client_manager.get_client_pair(client_id)
     if client is None or client_info is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
@@ -3038,8 +3044,7 @@ async def oauth_client_authorize(
                 detail='Failed to re-register OAuth client',
             )
 
-        client = await oauth_client_manager.get_client(client_id)
-        client_info = await oauth_client_manager.get_client_info(client_id)
+        client, client_info = await oauth_client_manager.get_client_pair(client_id)
         if client is None or client_info is None:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -88,7 +88,7 @@ from open_webui.env import (
 from open_webui.events import EVENTS, publish_event
 from open_webui.models.auths import Auths
 from open_webui.models.config import Config
-from open_webui.models.groups import GroupForm, GroupModel, Groups, GroupUpdateForm
+from open_webui.models.groups import GroupForm, Groups
 from open_webui.models.oauth_sessions import OAuthSessions
 from open_webui.models.users import Users
 from open_webui.retrieval.web.utils import assert_identity_encoding, get_ssrf_safe_session, validate_url
@@ -982,7 +982,7 @@ class OAuthClientManager(OAuthSessionRefresher):
         self.app = app
         self.clients = {}
 
-    def add_client(self, client_id, oauth_client_info: OAuthClientInformationFull):
+    def add_client(self, client_id, oauth_client_info: OAuthClientInformationFull, *, connection=None):
         kwargs = {
             'name': client_id,
             'client_id': oauth_client_info.client_id,
@@ -1026,28 +1026,21 @@ class OAuthClientManager(OAuthSessionRefresher):
         ):
             del kwargs['code_challenge_method']
 
+        # Authlib also caches by name. Drop its old registration before replacing ours.
+        self.remove_client(client_id)
         self.clients[client_id] = {
+            'connection': copy.deepcopy(connection),
             'client': self.oauth.register(**kwargs),
             'client_info': oauth_client_info,
         }
         return self.clients[client_id]
 
     async def ensure_client_from_config(self, client_id):
-        """
-        Lazy-load an OAuth client from the current TOOL_SERVER_CONNECTIONS
-        config if it hasn't been registered on this node yet.
-        """
+        """Check persistent settings even on a cache hit, including writes by other workers."""
         if not ENABLE_TOOL_SERVERS:
             raise HTTPException(status_code=403, detail='Tool servers are disabled')
 
-        if client_id in self.clients:
-            return self.clients[client_id]['client']
-
-        try:
-            connections = await Config.get('tool_server.connections', [])
-        except Exception:
-            connections = []
-
+        connections = await Config.get('tool_server.connections', [])
         for connection in connections or []:
             if connection.get('type', 'openapi') != 'mcp':
                 continue
@@ -1066,11 +1059,19 @@ class OAuthClientManager(OAuthSessionRefresher):
             if not oauth_client_info:
                 continue
 
+            cached = self.clients.get(client_id)
+            if cached and cached.get('connection') == connection:
+                return cached['client']
             try:
                 oauth_client_info = resolve_oauth_client_info(connection)
                 oauth_client_info = await recover_oauth_client_metadata(connection, oauth_client_info)
                 oauth_client_info = apply_connection_oauth_options(connection, oauth_client_info)
-                return self.add_client(expected_client_id, OAuthClientInformationFull(**oauth_client_info))['client']
+                # Metadata discovery can wait on the network while an administrator edits the server.
+                if connection not in (await Config.get('tool_server.connections', []) or []):
+                    break
+                return self.add_client(
+                    expected_client_id, OAuthClientInformationFull(**oauth_client_info), connection=connection
+                )['client']
             except InvalidToken:
                 log.error(
                     'Failed to lazily add OAuth client %s from config: InvalidToken. '
@@ -1087,6 +1088,7 @@ class OAuthClientManager(OAuthSessionRefresher):
                 )
                 continue
 
+        self.remove_client(client_id)
         return None
 
     def remove_client(self, client_id):
@@ -1169,7 +1171,7 @@ class OAuthClientManager(OAuthSessionRefresher):
                         )
                     ):
                         log.warning(
-                            f'OAuth client preflight detected invalid registration for {client_info.client_id}: {error} {error_description}'
+                            'OAuth client preflight detected invalid registration (HTTP %s)', resp.status
                         )
 
                         return False
@@ -1178,25 +1180,19 @@ class OAuthClientManager(OAuthSessionRefresher):
 
         return True
 
+    async def get_client_pair(self, client_id):
+        """Read the client and its options from the same configuration snapshot."""
+        await self.ensure_client_from_config(client_id)
+        entry = self.clients.get(client_id)
+        return (entry['client'], entry['client_info']) if entry else (None, None)
+
     async def get_client(self, client_id):
-        if not ENABLE_TOOL_SERVERS:
-            raise HTTPException(status_code=403, detail='Tool servers are disabled')
-
-        if client_id not in self.clients:
-            await self.ensure_client_from_config(client_id)
-
-        client = self.clients.get(client_id)
-        return client['client'] if client else None
+        client, _ = await self.get_client_pair(client_id)
+        return client
 
     async def get_client_info(self, client_id):
-        if not ENABLE_TOOL_SERVERS:
-            raise HTTPException(status_code=403, detail='Tool servers are disabled')
-
-        if client_id not in self.clients:
-            await self.ensure_client_from_config(client_id)
-
-        client = self.clients.get(client_id)
-        return client['client_info'] if client else None
+        _, info = await self.get_client_pair(client_id)
+        return info
 
     async def get_server_metadata_url(self, client_id):
         client = await self.get_client(client_id)
@@ -1267,7 +1263,7 @@ class OAuthClientManager(OAuthSessionRefresher):
             return None
 
         try:
-            client = await self.get_client(client_id)
+            client, client_info = await self.get_client_pair(client_id)
             if not client:
                 log.error(f'No OAuth client found for provider {client_id}')
                 return None
@@ -1284,7 +1280,6 @@ class OAuthClientManager(OAuthSessionRefresher):
                 'refresh_token': token_data['refresh_token'],
                 'client_id': client.client_id,
             }
-            client_info = await self.get_client_info(client_id)
             if should_send_oauth_resource(client_info):
                 refresh_data['resource'] = client_info.resource
 
@@ -1339,14 +1334,8 @@ class OAuthClientManager(OAuthSessionRefresher):
             return None
 
     async def handle_authorize(self, request, client_id: str, user_id: str) -> RedirectResponse:
-        client = await self.get_client(client_id)
-        if client is None:
-            raise HTTPException(404)
-        client_info = await self.get_client_info(client_id)
-        if client_info is None:
-            # get_client registers client_info too
-            client_info = await self.get_client_info(client_id)
-        if client_info is None:
+        client, client_info = await self.get_client_pair(client_id)
+        if client is None or client_info is None:
             raise HTTPException(404)
 
         redirect_uri = client_info.redirect_uris[0] if client_info.redirect_uris else None
@@ -1383,7 +1372,7 @@ class OAuthClientManager(OAuthSessionRefresher):
             )
 
     async def handle_callback(self, request, client_id: str, response):
-        client = await self.get_client(client_id)
+        client, client_info = await self.get_client_pair(client_id)
         if client is None:
             raise HTTPException(404)
 
@@ -1391,7 +1380,6 @@ class OAuthClientManager(OAuthSessionRefresher):
         state = request.query_params.get('state')
         user_id = None
         try:
-            client_info = await self.get_client_info(client_id)
             state_data = await client.framework.get_state_data(request.session, state) if state else None
             user_id = state_data.get('user_id') if state_data else None
             if not user_id:
@@ -1799,7 +1787,7 @@ class OAuthManager(OAuthSessionRefresher):
         return user
 
     async def update_user_groups(
-        self, request, user, user_data, default_permissions, db=None, *, token_claims: dict | None = None
+        self, request, user, user_data, default_permissions, db=None, *, provider: str, token_claims: dict | None = None
     ):
         auth_config = await get_oauth_runtime_config()
         log.debug('Running OAUTH Group management')
@@ -1807,34 +1795,21 @@ class OAuthManager(OAuthSessionRefresher):
 
         blocked_groups = _parse_blocked_groups(auth_config.OAUTH_BLOCKED_GROUPS)
 
-        user_oauth_groups = []
-        if oauth_claim:
-            claim_data = _get_claim(user_data, oauth_claim)
-            if claim_data is None and token_claims is not None:
-                claim_data = _get_claim(token_claims, oauth_claim)
+        if not oauth_claim:
+            return
+        claim_data = _get_claim(user_data, oauth_claim)
+        if claim_data is None and token_claims is not None:
+            claim_data = _get_claim(token_claims, oauth_claim)
 
-            if isinstance(claim_data, list):
-                user_oauth_groups = claim_data
-            elif isinstance(claim_data, str):
-                # Split by the configured separator if present
-                if OAUTH_GROUPS_SEPARATOR in claim_data:
-                    user_oauth_groups = claim_data.split(OAUTH_GROUPS_SEPARATOR)
-                else:
-                    user_oauth_groups = [claim_data]
-            else:
-                user_oauth_groups = []
+        # Only an explicit empty array revokes all managed memberships.
+        if isinstance(claim_data, str):
+            claim_data = claim_data.split(OAUTH_GROUPS_SEPARATOR) if OAUTH_GROUPS_SEPARATOR else [claim_data]
+        if not isinstance(claim_data, list) or not all(isinstance(g, str) and g.strip() for g in claim_data):
+            claim_data = None
+        user_oauth_groups = claim_data
 
-        user_current_groups: list[GroupModel] = await Groups.get_groups_by_member_id(user.id, db=db)
-        if oauth_claim and claim_data is None and token_claims is not None and user_current_groups:
-            log.warning('Token exchange denied: no readable groups claim in userinfo or the token')
-            raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
-        all_available_groups: list[GroupModel] = await Groups.get_all_groups(db=db)
-
-        # Create groups if they don't exist and creation is enabled
-        if auth_config.ENABLE_OAUTH_GROUP_CREATION:
-            log.debug('Checking for missing groups to create...')
-            all_group_names = {g.name for g in all_available_groups}
-            groups_created = False
+        if auth_config.ENABLE_OAUTH_GROUP_CREATION and user_oauth_groups:
+            all_group_names = {g.name for g in await Groups.get_all_groups(db=db)}
             # Determine creator ID: Prefer admin, fallback to current user if no admin exists
             admin_user = await Users.get_super_admin_user()
             creator_id = admin_user.id if admin_user else user.id
@@ -1859,7 +1834,6 @@ class OAuthManager(OAuthSessionRefresher):
                                 created_group.id,
                                 creator_id,
                             )
-                            groups_created = True
                             # Add to local set to prevent duplicate creation attempts in this run
                             all_group_names.add(group_name)
                             await publish_event(
@@ -1874,86 +1848,17 @@ class OAuthManager(OAuthSessionRefresher):
                     except Exception as e:
                         log.error(f"Error creating group '{group_name}' via OAuth: {type(e).__name__}")
 
-            # Refresh the list of all available groups if any were created
-            if groups_created:
-                all_available_groups = await Groups.get_all_groups(db=db)
-                log.debug('Refreshed list of all available groups after creation.')
-
-        log.debug('Oauth Groups claim: %s', oauth_claim)
-        log.debug('User oauth groups: %s', user_oauth_groups)
-        log.debug("User's current groups: %s", [g.name for g in user_current_groups])
-        log.debug('All groups available in OpenWebUI: %s', [g.name for g in all_available_groups])
-
-        # Remove groups that user is no longer a part of
-        for group_model in user_current_groups:
-            if (
-                user_oauth_groups
-                and group_model.name not in user_oauth_groups
-                and not is_in_blocked_groups(group_model.name, blocked_groups)
-            ):
-                # Remove group from user
-                log.debug('Removing user from group %s as it is no longer in their oauth groups', group_model.name)
-                if await Groups.remove_users_from_group(group_model.id, [user.id], db=db):
-                    await publish_event(
-                        request,
-                        EVENTS.GROUP_MEMBER_REMOVED,
-                        actor=user,
-                        subject_id=group_model.id,
-                        source='oauth',
-                        data={'user_ids': [user.id]},
-                    )
-
-                # In case a group is created, but perms are never assigned to the group by hitting "save"
-                group_permissions = group_model.permissions
-                if not group_permissions:
-                    group_permissions = default_permissions
-
-                await Groups.update_group_by_id(
-                    id=group_model.id,
-                    form_data=GroupUpdateForm(
-                        name=group_model.name,
-                        description=group_model.description,
-                        permissions=group_permissions,
-                    ),
-                    overwrite=False,
-                    db=db,
-                )
-
-        # Add user to new groups
-        for group_model in all_available_groups:
-            if (
-                user_oauth_groups
-                and group_model.name in user_oauth_groups
-                and not any(gm.name == group_model.name for gm in user_current_groups)
-                and not is_in_blocked_groups(group_model.name, blocked_groups)
-            ):
-                # Add user to group
-                log.debug('Adding user to group %s as it was found in their oauth groups', group_model.name)
-
-                if await Groups.add_users_to_group(group_model.id, [user.id], db=db):
-                    await publish_event(
-                        request,
-                        EVENTS.GROUP_MEMBER_ADDED,
-                        actor=user,
-                        subject_id=group_model.id,
-                        source='oauth',
-                        data={'user_ids': [user.id]},
-                    )
-
-                # In case a group is created, but perms are never assigned to the group by hitting "save"
-                group_permissions = group_model.permissions
-                if not group_permissions:
-                    group_permissions = default_permissions
-
-                await Groups.update_group_by_id(
-                    id=group_model.id,
-                    form_data=GroupUpdateForm(
-                        name=group_model.name,
-                        description=group_model.description,
-                        permissions=group_permissions,
-                    ),
-                    overwrite=False,
-                    db=db,
+        changes = await Groups.sync_oauth_memberships(
+            user.id, provider, user_oauth_groups, lambda name: is_in_blocked_groups(name, blocked_groups)
+        )
+        if changes is None:
+            log.warning('OAuth login denied because managed memberships could not be verified')
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+        removed, added = changes
+        for event, ids in ((EVENTS.GROUP_MEMBER_REMOVED, removed), (EVENTS.GROUP_MEMBER_ADDED, added)):
+            for gid in ids:
+                await publish_event(
+                    request, event, actor=user, subject_id=gid, source='oauth', data={'user_ids': [user.id]}
                 )
 
     async def _process_picture_url(self, picture_url: str, access_token: str = None) -> str | None:
@@ -2322,6 +2227,7 @@ class OAuthManager(OAuthSessionRefresher):
 
             if auth_config.ENABLE_OAUTH_GROUP_MANAGEMENT:
                 await self.update_user_groups(
+                    provider=provider,
                     request=request,
                     user=user,
                     user_data=user_data,

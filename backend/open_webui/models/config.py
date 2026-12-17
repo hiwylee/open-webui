@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
+from copy import deepcopy
 from typing import Any, ClassVar
 
 from fastapi.encoders import jsonable_encoder
@@ -85,15 +86,26 @@ def _split_api_config_fragment(fragment: str) -> tuple[str, list[str]] | None:
     return None
 
 
-def _assign_path(target: dict, path: list[str], value: Any) -> None:
+def _same_json(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _assign_path(target: dict, path: list[str], value: Any) -> bool:
     current = target
     for part in path[:-1]:
-        next_value = current.get(part)
-        if not isinstance(next_value, dict):
-            next_value = {}
-            current[part] = next_value
-        current = next_value
+        current = current.setdefault(part, {})
+        if not isinstance(current, dict):
+            return False
+    if path[-1] in current and not _same_json(current[path[-1]], value):
+        return False
     current[path[-1]] = value
+    return True
 
 
 def _json_value(value: Any) -> Any:
@@ -265,6 +277,25 @@ class Config(Base):
         await db.flush()
 
     @staticmethod
+    async def replace_if_unchanged(key: str, expected: Any, value: Any) -> bool:
+        """Reject stale snapshots after external requests, including list reorders."""
+        if not Config.persistent_enabled_for(key):
+            if not _same_json(Config.default_value(key), expected):
+                return False
+            Config.DEFAULTS[key] = _json_value(value)
+            return True
+        async with get_async_db() as db:
+            if db.bind.dialect.name == 'sqlite':
+                await db.execute(text('BEGIN IMMEDIATE'))
+            row = await db.get(Config, key, with_for_update=True)
+            if row is None or not _same_json(row.value, expected):
+                return False
+            row.value = _json_value(value)
+            row.updated_at = int(time.time())
+            await db.commit()
+            return True
+
+    @staticmethod
     async def delete(key: str) -> bool:
         """Delete a config key. Returns True if it existed."""
         async with get_async_db() as db:
@@ -320,40 +351,26 @@ class Config(Base):
             return
 
         async with get_async_db() as db:
-            result = await db.execute(select(Config).where(Config.key.like(f'{old_prefix}.%')))
-            rows = result.scalars().all()
-            if not rows:
-                return
-
+            prefix = old_prefix + '.'
+            result = await db.execute(
+                select(Config).where(Config.key.startswith(prefix, autoescape=True)).with_for_update()
+            )
             now = int(time.time())
-            insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
             moved_count = 0
-            deleted_count = 0
-            for row in rows:
-                new_key = f'{new_prefix}.{row.key.removeprefix(f"{old_prefix}.")}'
-                existing = await db.get(Config, new_key)
-                if existing is None and db.bind.dialect.name == 'oracle':
-                    await _oracle_merge_config(db, [dict(key=new_key, value=row.value, updated_at=now)])
-                    moved_count += 1
-                elif existing is None:
-                    await db.execute(
-                        insert(Config)
-                        .values(key=new_key, value=row.value, updated_at=now)
-                        .on_conflict_do_nothing(index_elements=['key'])
-                    )
-                    moved_count += 1
-                else:
-                    deleted_count += 1
-                await db.delete(row)
+            for row in result.scalars():
+                # SQLite LIKE can also return different-case matches.
+                if not row.key.startswith(prefix):
+                    continue
+                new_key = new_prefix + '.' + row.key[len(prefix):]
+                if await db.get(Config, new_key) is not None:
+                    continue
+                # A concurrent target insert must roll back the move.
+                row.key = new_key
+                row.updated_at = now
+                moved_count += 1
 
             await db.commit()
-            log.info(
-                'Renamed %d config keys from %s.* to %s.*; deleted %d old duplicates',
-                moved_count,
-                old_prefix,
-                new_prefix,
-                deleted_count,
-            )
+            log.info('Renamed %d config keys from %s.* to %s.*', moved_count, old_prefix, new_prefix)
 
     @staticmethod
     async def repair_config_rows() -> None:
@@ -366,19 +383,21 @@ class Config(Base):
             orphan_keys: list[str] = []
             default_model_keys: list[str] = []
             now = int(time.time())
-            insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
-
             for config_key, aliases in DICT_CONFIG_KEY_ALIASES.items():
                 prefixes = (config_key, *aliases)
                 rows = []
                 for key_prefix in prefixes:
-                    result = await db.execute(select(Config).where(Config.key.like(f'{key_prefix}.%')))
+                    result = await db.execute(
+                        select(Config).where(Config.key.startswith(key_prefix + '.', autoescape=True)).with_for_update()
+                    )
                     rows.extend(result.scalars().all())
                 if not rows:
                     continue
 
-                existing = await db.get(Config, config_key)
-                repaired = existing.value if existing and isinstance(existing.value, dict) else {}
+                existing = await db.get(Config, config_key, with_for_update=True)
+                if existing and not isinstance(existing.value, dict):
+                    continue
+                repaired = deepcopy(existing.value) if existing else {}
 
                 repaired_any = False
                 for row in rows:
@@ -405,7 +424,8 @@ class Config(Base):
                         if not isinstance(target, dict):
                             continue
 
-                    _assign_path(target, field_path, row.value)
+                    if not _assign_path(target, field_path, row.value):
+                        continue
                     orphan_keys.append(row.key)
                     repaired_any = True
 
@@ -415,14 +435,9 @@ class Config(Base):
                 if existing:
                     existing.value = repaired
                     existing.updated_at = now
-                elif db.bind.dialect.name == 'oracle':
-                    await _oracle_merge_config(db, [dict(key=config_key, value=repaired, updated_at=now)])
                 else:
-                    await db.execute(
-                        insert(Config)
-                        .values(key=config_key, value=repaired, updated_at=now)
-                        .on_conflict_do_nothing(index_elements=['key'])
-                    )
+                    # Fail atomically if another writer created the parent.
+                    db.add(Config(key=config_key, value=repaired, updated_at=now))
                 repaired_keys.append(config_key)
 
             if orphan_keys:

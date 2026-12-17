@@ -5,6 +5,7 @@ URL with an explicit service_name. Creates permanent test objects; never drops t
 """
 
 import os
+import tempfile
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -59,11 +60,13 @@ def main():
 
     run('-c', 'import open_webui.config')
     with engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalar_one() == 'owui_0003'
+        assert conn.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalar_one() == 'owui_0004'
         assert conn.exec_driver_sql("SELECT updated_at FROM config WHERE key='probe'").scalar_one() == 123
         assert conn.exec_driver_sql('SELECT count(*) FROM user_tables').scalar_one() == 62
     print('PASS Oracle phase recovery, concurrent startup, repeat startup and data preservation')
 
 
 if __name__ == '__main__':
-    main()
+    with tempfile.TemporaryDirectory() as workdir:
+        os.environ.update(DATA_DIR=workdir, STATIC_DIR=os.path.join(workdir, 'static'))
+        main()

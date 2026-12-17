@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import sys
 import traceback
 from typing import TYPE_CHECKING
@@ -24,6 +25,14 @@ from open_webui.utils.json_codec import JSONCodec
 
 if TYPE_CHECKING:
     from loguru import Message, Record
+
+
+_WEBHOOK_URL = re.compile(r'(/channels/webhooks/[^/\s?]+/)[^\s"]+')
+
+
+def redact_webhook_url(value: str) -> str:
+    """Hide the credential and any query string without changing the routed URL."""
+    return _WEBHOOK_URL.sub(r'\1[REDACTED]', value)
 
 
 def stdout_format(record: 'Record') -> str:

@@ -32,7 +32,7 @@ from open_webui.env import (
     USE_SLIM,
 )
 from open_webui.utils.json_codec import JSONCodec
-from sqlalchemy import Dialect, MetaData, create_engine, event, text, types
+from sqlalchemy import Dialect, MetaData, create_engine, event, func, literal, text, types
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.declarative import declarative_base
@@ -310,6 +310,8 @@ def _make_async_url(url: str) -> str:
 def oracle_engine_kwargs(url):
     if url.startswith('oracle+oracledb://'):
         if ORACLE_METADATA_WALLET:
+            if url != 'oracle+oracledb://':
+                raise ValueError('Wallet migrations require DATABASE_MIGRATION_URL to be unset or oracle+oracledb://')
             from open_webui.internal.oracle_compatibility import wallet_args
 
             return {'connect_args': wallet_args(), 'hide_parameters': True}
@@ -626,3 +628,16 @@ def recursive_union(chain, step):
     keys = ', '.join(column.name for column in chain.c)
     tree = chain.union_all(step).suffix_with(f"CYCLE {keys} SET cycle_flag TO 'Y' DEFAULT 'N'")
     return select(*tree.c).where(text("cycle_flag = 'N'")).distinct().subquery()
+
+
+def text_equals(column, value):
+    if engine.dialect.name == 'oracle' and value is not None:
+        return func.dbms_lob.compare(column, literal(value, type_=types.Text())) == 0
+    return column == value
+
+
+def text_sort_key(column):
+    # Bound the returned VARCHAR2 even for four-byte characters. Callers break ties by ID.
+    if engine.dialect.name == 'oracle':
+        return func.dbms_lob.substr(column, 1000, 1)
+    return column

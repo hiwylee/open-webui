@@ -90,6 +90,8 @@ def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False, b
             continue
         for col in model.columns:
             key = name(col.name)
+            if baseline and (table, key) == ('GROUP_MEMBER', 'OAUTH_PROVIDER') and key not in actual:
+                continue  # Added in owui_0004
             if key not in actual:
                 errors.append(f'{table}.{key}: missing column')
                 continue

@@ -1845,6 +1845,7 @@ async def token_exchange(
     )
     if await Config.get('oauth.enable_group_mapping'):
         await oauth_manager.update_user_groups(
+            provider=provider,
             request=request,
             user=user,
             user_data=user_data,

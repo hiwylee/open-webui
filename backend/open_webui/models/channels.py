@@ -4,7 +4,7 @@ import uuid
 from typing import Optional
 
 from open_webui.models.notifications import emit_changes, update_notifications_read_at_by_resource_id
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, text_equals, JSONField, get_async_db_context
 from open_webui.models.access_grants import (
     AccessGrantModel,
     AccessGrants,
@@ -1061,7 +1061,7 @@ class ChannelTable:
             result = await db.execute(
                 select(ChannelWebhook).filter(
                     ChannelWebhook.id == webhook_id,
-                    ChannelWebhook.token == token,
+                    text_equals(ChannelWebhook.token, token),
                 )
             )
             webhook = result.scalars().first()

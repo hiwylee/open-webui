@@ -389,6 +389,7 @@ async def set_tool_servers_config(
                     request.app.state.oauth_client_manager.add_client(
                         f'{server_type}:{server_id}',
                         OAuthClientInformationFull(**oauth_client_info),
+                        connection=connection,
                     )
                 except Exception as e:
                     log.debug(

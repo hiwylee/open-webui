@@ -4,7 +4,7 @@ import uuid
 from datetime import date
 from typing import Literal, Optional
 
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, text_equals, text_sort_key
 from open_webui.models.comments import delete_resource_comments
 from open_webui.models.folders import Folder
 from open_webui.models.notifications import emit_changes
@@ -295,7 +295,7 @@ def set_status(task: Task, status: str, statuses: list[dict], now: int, old_stat
 def priority_rank():
     """Most urgent first when sorted ascending; no priority last."""
     return case(
-        *[(Task.priority == priority, index) for index, priority in enumerate(TASK_PRIORITIES)],
+        *[(text_equals(Task.priority, priority), index) for index, priority in enumerate(TASK_PRIORITIES)],
         else_=len(TASK_PRIORITIES),
     )
 
@@ -434,7 +434,11 @@ class TasksTable:
         for column, values in ((Task.priority, priorities), (Task.assignee_id, assignee_ids)):
             if values:
                 named = [value for value in values if value != 'none']
-                conditions.append(or_(column.in_(named), column.is_(None)) if 'none' in values else column.in_(named))
+                if column is Task.priority:
+                    match = or_(false(), *(text_equals(column, value) for value in named))
+                else:
+                    match = column.in_(named)
+                conditions.append(or_(match, column.is_(None)) if 'none' in values else match)
         if search and search.strip():
             text = search.strip()
             matches = [Task.title.ilike(f'%{text}%')]
@@ -451,12 +455,15 @@ class TasksTable:
             # Descending puts the most urgent first.
             order = [direction(priority_rank(), not ascending)]
         elif sort_by == 'due_date':
-            order = [Task.due_date.is_(None), direction(Task.due_date, ascending)]
+            order = [
+                case((Task.due_date.is_(None), 1), else_=0),
+                direction(text_sort_key(Task.due_date), ascending),
+            ]
         elif sort_by == 'title':
-            order = [direction(func.lower(Task.title), ascending)]
+            order = [direction(func.lower(text_sort_key(Task.title)), ascending)]
         else:
             order = [direction(Task.created_at if sort_by == 'created_at' else Task.updated_at, ascending)]
-        order.append(Task.number.desc())
+        order.extend((Task.number.desc(), Task.id.asc()))
 
         async with get_async_db_context(db) as db:
             if categories:

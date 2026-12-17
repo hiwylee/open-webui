@@ -16,6 +16,7 @@ from loguru import logger
 from open_webui.env import AUDIT_INCLUDED_PATHS, AUDIT_LOG_LEVEL, ENABLE_AUDIT_GET_REQUESTS, MAX_BODY_LOG_SIZE
 from open_webui.models.users import UserModel
 from open_webui.utils.auth import get_current_user, get_http_authorization_cred
+from open_webui.utils.logger import redact_webhook_url
 from open_webui.utils.response import normalize_usage
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -134,7 +135,7 @@ def log_model_usage(
                 user=user.model_dump(include={'id', 'name', 'email', 'role'}),
                 audit_level=request.state.audit_level,
                 verb=request.method,
-                request_uri=str(request.url),
+                request_uri=redact_webhook_url(str(request.url)),
                 source_ip=request.client.host if request.client else None,
                 user_agent=request.headers.get('user-agent'),
                 model_id=model_id,
@@ -350,7 +351,7 @@ class AuditLoggingMiddleware:
                 user=user,
                 audit_level=self.audit_level.value,
                 verb=request.method,
-                request_uri=str(request.url),
+                request_uri=redact_webhook_url(str(request.url)),
                 response_status_code=context.metadata.get('response_status_code', None),
                 source_ip=request.client.host if request.client else None,
                 user_agent=request.headers.get('user-agent'),

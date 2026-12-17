@@ -39,6 +39,7 @@ from open_webui.env import (
 )
 from open_webui.models.config import Config
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.logger import redact_webhook_url
 
 
 async def seed_registered_defaults():
@@ -56,6 +57,11 @@ async def async_reset_config():
 
 class EndpointFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn's AccessFormatter also reads the original positional arguments.
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact_webhook_url(arg) if isinstance(arg, str) else arg for arg in record.args)
+        if isinstance(record.msg, str) and not record.args:
+            record.msg = redact_webhook_url(record.msg)
         message = record.getMessage()
         return '/health' not in message and '/ready' not in message
 

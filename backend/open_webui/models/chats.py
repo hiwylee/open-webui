@@ -15,7 +15,7 @@ from open_webui.models.chat_views import ChatViewState
 from open_webui.models.notifications import emit_changes
 from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, JSONField, get_async_db, get_async_db_context, strip_nul_from_json
+from open_webui.internal.db import Base, text_sort_key, JSONField, get_async_db, get_async_db_context, strip_nul_from_json
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.automations import AutomationRun
 from open_webui.models.chat_messages import ChatMessage, ChatMessages
@@ -165,12 +165,16 @@ def folder_priority_rank():
     )
 
 
+def chat_sort_column(name):
+    return text_sort_key(Chat.title) if name == 'title' else getattr(Chat, name)
+
+
 def chat_list_order(sort_by: str = 'updated_at', sort_dir: str = 'desc', user_id: str | None = None):
     if sort_by == 'priority':
         rank = folder_priority_rank()
         return (rank.asc() if sort_dir == 'asc' else rank.desc()), Chat.updated_at.desc(), Chat.id
     if sort_by != 'unread_updated_at':
-        sort_column = {'title': Chat.title, 'created_at': Chat.created_at}.get(sort_by, Chat.updated_at)
+        sort_column = chat_sort_column(sort_by) if sort_by in ('title', 'created_at') else Chat.updated_at
         order_clause = sort_column.asc() if sort_dir == 'asc' else sort_column.desc()
         return order_clause, Chat.id
 
@@ -1626,9 +1630,9 @@ class ChatTable:
                         raise ValueError('Invalid order_by field')
 
                     if direction.lower() == 'asc':
-                        stmt = stmt.order_by(getattr(Chat, order_by).asc(), Chat.id)
+                        stmt = stmt.order_by(chat_sort_column(order_by).asc(), Chat.id)
                     elif direction.lower() == 'desc':
-                        stmt = stmt.order_by(getattr(Chat, order_by).desc(), Chat.id)
+                        stmt = stmt.order_by(chat_sort_column(order_by).desc(), Chat.id)
                     else:
                         raise ValueError('Invalid direction for ordering')
             else:
@@ -1706,9 +1710,9 @@ class ChatTable:
 
                 if order_by and direction and getattr(Chat, order_by):
                     if direction.lower() == 'asc':
-                        stmt = stmt.order_by(getattr(Chat, order_by).asc(), Chat.id)
+                        stmt = stmt.order_by(chat_sort_column(order_by).asc(), Chat.id)
                     elif direction.lower() == 'desc':
-                        stmt = stmt.order_by(getattr(Chat, order_by).desc(), Chat.id)
+                        stmt = stmt.order_by(chat_sort_column(order_by).desc(), Chat.id)
                     else:
                         raise ValueError('Invalid direction for ordering')
             else:
@@ -1863,7 +1867,7 @@ class ChatTable:
             is_asc = direction == 'asc'
 
             if order_by == 'title':
-                primary_sort = Chat.title.asc() if is_asc else Chat.title.desc()
+                primary_sort = text_sort_key(Chat.title).asc() if is_asc else text_sort_key(Chat.title).desc()
             elif order_by == 'user_name':
                 primary_sort = User.name.asc() if is_asc else User.name.desc()
             else:
@@ -2221,9 +2225,9 @@ class ChatTable:
                 if order_by and direction:
                     if hasattr(Chat, order_by):
                         if direction.lower() == 'asc':
-                            stmt = stmt.order_by(getattr(Chat, order_by).asc(), Chat.id)
+                            stmt = stmt.order_by(chat_sort_column(order_by).asc(), Chat.id)
                         elif direction.lower() == 'desc':
-                            stmt = stmt.order_by(getattr(Chat, order_by).desc(), Chat.id)
+                            stmt = stmt.order_by(chat_sort_column(order_by).desc(), Chat.id)
                 else:
                     stmt = stmt.order_by(Chat.updated_at.desc(), Chat.id)
 

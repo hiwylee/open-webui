@@ -262,12 +262,20 @@ def active_owners(team_ids: list[str]):
     )
 
 
+async def lock_team(db, team_id):
+    # Serialize competing removals and demotions before reading the owner set.
+    if db.bind.dialect.name == 'sqlite':
+        # SQLite ignores FOR UPDATE. Acquire its writer lock before counting owners.
+        await db.execute(update(Team).where(Team.id == team_id).values(updated_at=Team.updated_at))
+    return await db.get(Team, team_id, with_for_update=True, populate_existing=True)
+
+
 async def check_owner_remains(
     db, team_id: str, removed: frozenset[str] = frozenset(), demoted: frozenset[str] = frozenset()
 ) -> None:
     """Raise before writing when this would leave a top-level team without an owner.
     A sub-team is owned through its parent, so it may have no owner of its own."""
-    team = await db.get(Team, team_id)
+    team = await lock_team(db, team_id)
     if team is None or team.parent_id:
         return
     owners = {user_id for _, user_id in await db.execute(active_owners([team_id]))}
@@ -600,9 +608,13 @@ class TeamsTable:
             )
             await check_owner_remains(db, team_id, removed=frozenset(removed))
             below = descendant_teams([team_id])
+            team_ids = select(below.c.team_id)
+            if db.bind.dialect.name == 'oracle':
+                # Oracle rejects a top-level recursive WITH before DELETE.
+                team_ids = (await db.scalars(team_ids)).all()
             await db.execute(
                 delete(TeamMember).where(
-                    TeamMember.team_id.in_(select(below.c.team_id)), TeamMember.user_id.in_(removed)
+                    TeamMember.team_id.in_(team_ids), TeamMember.user_id.in_(removed)
                 )
             )
             await db.execute(update(Team).where(Team.id == team_id).values(updated_at=int(time.time())))
@@ -656,10 +668,10 @@ class TeamsTable:
         async with get_async_db_context(db) as db:
             if db.bind.dialect.name == 'oracle':
                 await lock_oracle_hierarchy(db, Team)
-            team = await db.get(Team, id)
+            fields = form_data.model_fields_set
+            team = await lock_team(db, id) if 'parent_id' in fields else await db.get(Team, id)
             if team is None:
                 return None
-            fields = form_data.model_fields_set
             if 'parent_id' in fields and form_data.parent_id != team.parent_id:
                 parent_id = form_data.parent_id
                 if parent_id:

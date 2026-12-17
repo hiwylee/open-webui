@@ -63,6 +63,11 @@ class GroupModel(BaseModel):
     name: str
     description: str
 
+    @field_validator('description', mode='before')
+    @classmethod
+    def normalize_description(cls, value):
+        return '' if value is None else value
+
     data: Optional[dict] = None
     meta: Optional[dict] = None
 
@@ -86,6 +91,7 @@ class GroupMember(Base):
         nullable=False,
     )
     user_id = Column(Text, nullable=False)
+    oauth_provider = Column(String(255), nullable=True)
     created_at = Column(BigInteger, nullable=True)
     updated_at = Column(BigInteger, nullable=True)
 
@@ -694,6 +700,38 @@ class GroupTable:
         if previous != target:
             await refresh_group_sessions([user_id])
         return True
+
+    async def sync_oauth_memberships(self, user_id: str, provider: str, names: list[str] | None, blocked):
+        """Change only direct grants made by this provider, under the hierarchy lock."""
+        if not provider:
+            raise ValueError('Missing OAuth provider')
+        async with hierarchy_transaction() as session:
+            groups = {gid: name for gid, name in await session.execute(select(Group.id, Group.name))
+                      if not blocked(name)}
+            grants = dict((await session.execute(
+                select(GroupMember.group_id, GroupMember.oauth_provider).where(GroupMember.user_id == user_id)
+            )).all())
+            managed = {gid for gid in groups if grants.get(gid) == provider}
+            if names is None:
+                # Unreadable claims cannot establish whether a managed grant is still valid.
+                return None if managed else (set(), set())
+            requested = set(names)
+            target = {gid for gid, name in groups.items() if name in requested}
+            removed, added = managed - target, target - grants.keys()
+            now = int(time.time())
+            if removed:
+                await session.execute(delete(GroupMember).where(
+                    GroupMember.user_id == user_id, GroupMember.oauth_provider == provider,
+                    GroupMember.group_id.in_(removed),
+                ))
+            for gid in added:
+                session.add(GroupMember(id=str(uuid.uuid4()), group_id=gid, user_id=user_id,
+                                        oauth_provider=provider, created_at=now, updated_at=now))
+            if removed or added:
+                await session.execute(update(Group).where(Group.id.in_(removed | added)).values(updated_at=now))
+        if removed or added:
+            await refresh_group_sessions([user_id])
+        return removed, added
 
     async def add_users_to_group(
         self, id: str, user_ids: Optional[list[str]] = None, db: Optional[AsyncSession] = None
