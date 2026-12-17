@@ -320,3 +320,6 @@ cypress/screenshots
 # Local temporary fixtures and screenshots
 /tmp/
 /artifacts/
+
+# Local Oracle metadata review handoff
+/docs/oracle-metadata-review.md
