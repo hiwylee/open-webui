@@ -5,7 +5,7 @@ from typing import Optional
 from contextlib import asynccontextmanager
 
 from open_webui.env import DEFAULT_GROUP_SHARE_PERMISSION
-from open_webui.internal.db import Base, JSONField, get_async_db_context, get_async_db
+from open_webui.internal.db import Base, JSONField, get_async_db_context, get_async_db, recursive_union
 from open_webui.models.access_grants import AccessGrant
 from open_webui.models.files import FileMetadataResponse
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -196,7 +196,7 @@ def resolve_group_default_models(groups):
 def ancestor_groups(group_ids):
     """Identifier-only recursion: UNION also terminates on externally introduced cycles."""
     chain = select(Group.id.label('group_id')).where(Group.id.in_(group_ids)).cte(recursive=True)
-    return chain.union(
+    return recursive_union(chain,
         select(Group.parent_group_id).join(chain, Group.id == chain.c.group_id).where(Group.parent_group_id.isnot(None))
     )
 
@@ -205,7 +205,7 @@ def descendant_groups(group_ids):
     chain = (
         select(Group.id.label('root_id'), Group.id.label('group_id')).where(Group.id.in_(group_ids)).cte(recursive=True)
     )
-    return chain.union(select(chain.c.root_id, Group.id).join(chain, Group.parent_group_id == chain.c.group_id))
+    return recursive_union(chain, select(chain.c.root_id, Group.id).join(chain, Group.parent_group_id == chain.c.group_id))
 
 
 def user_group_memberships(user_ids, include_inherited=False):
@@ -213,7 +213,7 @@ def user_group_memberships(user_ids, include_inherited=False):
     if not include_inherited:
         return direct.subquery()
     chain = direct.cte(recursive=True)
-    return chain.union(
+    return recursive_union(chain,
         select(chain.c.user_id, Group.parent_group_id)
         .join(Group, Group.id == chain.c.group_id)
         .where(Group.parent_group_id.isnot(None))

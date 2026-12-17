@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 
 from fastapi.encoders import jsonable_encoder
 from open_webui.internal.db import Base, get_async_db, get_async_db_context
-from sqlalchemy import JSON, BigInteger, Column, Text, delete, select
+from sqlalchemy import JSON, BigInteger, Column, Text, bindparam, delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,6 +98,34 @@ def _assign_path(target: dict, path: list[str], value: Any) -> None:
 
 def _json_value(value: Any) -> Any:
     return jsonable_encoder(value)
+
+
+async def _oracle_merge_config(db, rows, *, overwrite=False):
+    if not rows:
+        return
+    table = Config.__table__
+    target = db.get_bind(mapper=Config).dialect.identifier_preparer.format_table(table)
+    update = 'WHEN MATCHED THEN UPDATE SET t.value = :value_, t.updated_at = :ts' if overwrite else ''
+    # Under READ COMMITTED another session may commit this key after MERGE
+    # chose the insert branch. Resolve only a collision on the requested key.
+    collision = (
+        f'UPDATE {target} SET value = :value_, updated_at = :ts WHERE key = :k; '
+        'IF SQL%ROWCOUNT = 0 THEN RAISE; END IF;'
+        if overwrite
+        else f'SELECT COUNT(*) INTO found_key FROM {target} WHERE key = :k; '
+        'IF found_key = 0 THEN RAISE; END IF;'
+    )
+    statement = text(
+        'DECLARE found_key NUMBER; BEGIN '
+        f'MERGE INTO {target} t USING (SELECT :k AS k FROM dual) s ON (t.key = s.k) '
+        f'{update} '
+        'WHEN NOT MATCHED THEN INSERT (key, value, updated_at) VALUES (s.k, :value_, :ts); '
+        f'EXCEPTION WHEN DUP_VAL_ON_INDEX THEN {collision} END;'
+    ).bindparams(bindparam('value_', type_=table.c.value.type))
+    # Acquire keys in a stable order when multiple workers seed the same defaults.
+    params = [dict(k=row['key'], value_=row['value'], ts=row['updated_at']) for row in rows]
+    await db.execute(statement, sorted(params, key=lambda row: row['k']))
+
 
 
 # Model
@@ -226,6 +254,8 @@ class Config(Base):
             if existing:
                 existing.value = value
                 existing.updated_at = now
+            elif db.bind.dialect.name == 'oracle':
+                await _oracle_merge_config(db, [dict(key=key, value=value, updated_at=now)], overwrite=True)
             else:
                 await db.execute(
                     insert(Config)
@@ -276,7 +306,10 @@ class Config(Base):
             if new_rows:
                 insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
                 # Another instance starting at the same time may have seeded the same keys
-                await db.execute(insert(Config).on_conflict_do_nothing(index_elements=['key']), new_rows)
+                if db.bind.dialect.name == 'oracle':
+                    await _oracle_merge_config(db, new_rows)
+                else:
+                    await db.execute(insert(Config).on_conflict_do_nothing(index_elements=['key']), new_rows)
                 await db.commit()
                 log.info('Seeded %d new config defaults', len(new_rows))
 
@@ -299,7 +332,10 @@ class Config(Base):
             for row in rows:
                 new_key = f'{new_prefix}.{row.key.removeprefix(f"{old_prefix}.")}'
                 existing = await db.get(Config, new_key)
-                if existing is None:
+                if existing is None and db.bind.dialect.name == 'oracle':
+                    await _oracle_merge_config(db, [dict(key=new_key, value=row.value, updated_at=now)])
+                    moved_count += 1
+                elif existing is None:
                     await db.execute(
                         insert(Config)
                         .values(key=new_key, value=row.value, updated_at=now)
@@ -379,6 +415,8 @@ class Config(Base):
                 if existing:
                     existing.value = repaired
                     existing.updated_at = now
+                elif db.bind.dialect.name == 'oracle':
+                    await _oracle_merge_config(db, [dict(key=config_key, value=repaired, updated_at=now)])
                 else:
                     await db.execute(
                         insert(Config)

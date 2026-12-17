@@ -614,3 +614,14 @@ async def get_async_db_context(db: AsyncSession | None = None):
     else:
         async with get_async_db() as session:
             yield session
+
+
+def recursive_union(chain, step):
+    """Oracle recursive CTEs require UNION ALL. Exclude cycles and duplicate paths."""
+    if engine.dialect.name != 'oracle':
+        return chain.union(step)
+    from sqlalchemy import select
+
+    keys = ', '.join(column.name for column in chain.c)
+    tree = chain.union_all(step).suffix_with(f"CYCLE {keys} SET cycle_flag TO 'Y' DEFAULT 'N'")
+    return select(*tree.c).where(text("cycle_flag = 'N'")).distinct().subquery()

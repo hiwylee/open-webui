@@ -10,7 +10,6 @@ import alembic.context
 from alembic.runtime.migration import MigrationContext
 from open_webui.env import DATABASE_MIGRATION_URL, DATABASE_PASSWORD, DATABASE_SCHEMA, GLOBAL_LOG_LEVEL, LOG_FORMAT
 from open_webui.internal.db import enable_iam_token_auth, extract_ssl_params_from_url, reattach_ssl_params_to_url
-from open_webui.internal.db import oracle_engine_kwargs
 from open_webui.models.auths import Auth
 from open_webui.models.calendar import Calendar, CalendarEvent, CalendarEventAttendee  # noqa: F401
 from open_webui.models.chat_messages import ChatMessage  # noqa: F401
@@ -30,6 +29,8 @@ if LOG_FORMAT == 'json':
         log_handler.setFormatter(JSONFormatter())
 migration_metadata = Auth.metadata
 target_db_url = DATABASE_MIGRATION_URL
+if target_db_url.startswith(('oracle://', 'oracle+oracledb://')):
+    raise RuntimeError('Use the Oracle Alembic environment (alembic-oracle.ini) for Oracle migrations')
 base_url, ssl_query_params = extract_ssl_params_from_url(target_db_url)
 if ssl_query_params:
     target_db_url = reattach_ssl_params_to_url(base_url, ssl_query_params)
@@ -52,9 +53,6 @@ def run_migrations_offline() -> None:
 
 def _get_engine_connectable():
     """Build the database engine based on target URL and authentication credentials."""
-    if target_db_url and target_db_url.startswith(('oracle://', 'oracle+oracledb://')):
-        url = target_db_url.replace('oracle://', 'oracle+oracledb://', 1)
-        return create_engine(url, poolclass=pool.NullPool, **oracle_engine_kwargs(url))
     if target_db_url and target_db_url.startswith('sqlite+sqlcipher://'):
         if not DATABASE_PASSWORD or not DATABASE_PASSWORD.strip():
             raise ValueError('DATABASE_PASSWORD is required when using sqlite+sqlcipher:// URLs')

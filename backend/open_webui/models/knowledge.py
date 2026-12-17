@@ -4,7 +4,7 @@ import uuid
 from typing import Optional
 
 from open_webui.models.notifications import emit_changes
-from open_webui.config import FILE_CONTENT_SEARCH_MAX_CHARS
+from open_webui.env import FILE_CONTENT_SEARCH_MAX_CHARS
 from open_webui.models.comments import delete_resource_comments
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants

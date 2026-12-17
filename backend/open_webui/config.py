@@ -21,6 +21,7 @@ from open_webui.env import (
     BASE_DIR,
     DATA_DIR,
     DATABASE_URL,
+    DATABASE_MIGRATION_URL,
     ENABLE_ADMIN_CHAT_ACCESS,
     ENABLE_DB_MIGRATIONS,
     ENV,
@@ -72,9 +73,14 @@ def run_migrations():
 
         alembic_cfg = AlembicConfig(OPEN_WEBUI_DIR / 'alembic.ini')
 
-        migrations_path = OPEN_WEBUI_DIR / 'migrations'
+        oracle = DATABASE_URL.startswith(('oracle://', 'oracle+oracledb://'))
+        if oracle != DATABASE_MIGRATION_URL.startswith(('oracle://', 'oracle+oracledb://')):
+            raise RuntimeError('Oracle migration and application URLs must use the same database dialect')
+        migrations_path = OPEN_WEBUI_DIR / ('migrations_oracle' if oracle else 'migrations')
         alembic_cfg.set_main_option('script_location', str(migrations_path))
 
+        if oracle:
+            alembic_cfg.attributes['oracle_startup'] = True
         command.upgrade(alembic_cfg, 'head')
     except Exception as e:
         log.exception(f'Error running migrations: {e}')
@@ -1009,10 +1015,6 @@ FILE_MAX_SIZE = os.getenv('FILE_MAX_SIZE', os.getenv('RAG_FILE_MAX_SIZE'))
 FILE_MAX_SIZE = int(FILE_MAX_SIZE) if FILE_MAX_SIZE else None
 
 ENABLE_KNOWLEDGE_FILE_RETENTION = os.getenv('ENABLE_KNOWLEDGE_FILE_RETENTION', 'False').lower() == 'true'
-
-FILE_CONTENT_SEARCH_MAX_CHARS = int(
-    os.getenv('FILE_CONTENT_SEARCH_MAX_CHARS', os.getenv('RAG_FILE_CONTENT_SEARCH_MAX_CHARS', str(64 * 1024 * 1024)))
-)
 
 FILE_IMAGE_COMPRESSION_WIDTH = (
     int(os.getenv('FILE_IMAGE_COMPRESSION_WIDTH')) if os.getenv('FILE_IMAGE_COMPRESSION_WIDTH') else None

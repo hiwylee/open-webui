@@ -148,6 +148,10 @@ VERSION = PACKAGE_DATA['version']
 DEPLOYMENT_ID = os.getenv('DEPLOYMENT_ID', '')
 INSTANCE_ID = os.getenv('INSTANCE_ID', str(uuid4()))
 
+FILE_CONTENT_SEARCH_MAX_CHARS = int(
+    os.getenv('FILE_CONTENT_SEARCH_MAX_CHARS', os.getenv('RAG_FILE_CONTENT_SEARCH_MAX_CHARS', str(64 * 1024 * 1024)))
+)
+
 ENABLE_DB_MIGRATIONS = os.getenv('ENABLE_DB_MIGRATIONS', 'True').lower() == 'true'
 
 # Parse JSON across the app (HTTP request bodies, upstream provider responses, socket.io

@@ -3,7 +3,7 @@ import time
 import uuid
 from typing import Literal, Optional
 
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, recursive_union
 from open_webui.models.access_grants import AccessGrant
 from open_webui.models.groups import refresh_group_sessions
 from open_webui.models.users import User
@@ -245,13 +245,13 @@ def member_count():
 def ancestor_teams(team_ids):
     """These teams and every team above them. UNION also terminates on externally introduced cycles."""
     chain = select(Team.id.label('team_id')).where(Team.id.in_(team_ids)).cte(recursive=True)
-    return chain.union(select(Team.parent_id).join(chain, Team.id == chain.c.team_id).where(Team.parent_id.isnot(None)))
+    return recursive_union(chain, select(Team.parent_id).join(chain, Team.id == chain.c.team_id).where(Team.parent_id.isnot(None)))
 
 
 def descendant_teams(team_ids):
     """These teams and every team below them."""
     chain = select(Team.id.label('team_id')).where(Team.id.in_(team_ids)).cte(recursive=True)
-    return chain.union(select(Team.id).join(chain, Team.parent_id == chain.c.team_id))
+    return recursive_union(chain, select(Team.id).join(chain, Team.parent_id == chain.c.team_id))
 
 
 def active_owners(team_ids: list[str]):
