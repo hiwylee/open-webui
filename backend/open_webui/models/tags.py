@@ -9,6 +9,7 @@ import uuid
 # local imports
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.utils.misc import sanitize_text_for_db
+from open_webui.internal.oracle_insert import insert_unique
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
     JSON,
@@ -156,9 +157,6 @@ class TagTable:
 
     async def ensure_tags_exist(self, names: list[str], user_id: str, db: AsyncSession | None = None) -> None:
         """Create tag rows for any *names* that don't already exist for *user_id*."""
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
-        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
         names = [name for name in map(sanitize_text_for_db, names) if name]
         if not names:
             return
@@ -172,9 +170,7 @@ class TagTable:
                 if tag_id not in existing
             ]
             if new_tags:
-                insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
-                # A concurrent request may have created the same tag since the read above
-                await db.execute(insert(Tag).on_conflict_do_nothing(index_elements=['id', 'user_id']), new_tags)
+                await insert_unique(db, Tag, ['id', 'user_id'], new_tags)
                 await db.commit()
 
     async def get_tags_by_resource(
@@ -239,9 +235,6 @@ class TagTable:
         self, resource_type: str, tag_ids: dict[str, list[str]], user_id: str, db: AsyncSession | None = None
     ) -> None:
         """Add tags to the user's resources in one transaction, as {resource id: tag ids}."""
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
-        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
         links = [
             dict(
                 id=str(uuid.uuid4()),
@@ -258,11 +251,7 @@ class TagTable:
         if not links:
             return
         async with get_async_db_context(db) as db:
-            insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
-            await db.execute(
-                insert(ResourceTag).on_conflict_do_nothing(index_elements=['resource_type', 'resource_id', 'tag_id']),
-                links,
-            )
+            await insert_unique(db, ResourceTag, ['resource_type', 'resource_id', 'tag_id'], links)
             await db.commit()
 
     async def add_tag_to_resource(

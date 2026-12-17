@@ -312,8 +312,8 @@ def oracle_engine_kwargs(url):
         if ORACLE_METADATA_WALLET:
             from open_webui.internal.oracle_compatibility import wallet_args
 
-            return {'connect_args': wallet_args()}
-        return {}
+            return {'connect_args': wallet_args(), 'hide_parameters': True}
+        return {'hide_parameters': True}
     return None
 
 
@@ -323,6 +323,7 @@ def _json_codec_kwargs(kwargs: dict) -> dict:
     Unlike ``JSONField``, those serialize through the engine, which otherwise uses
     stdlib ``json``. With ``ENABLE_JITER`` off JSONCodec is stdlib ``json`` anyway.
     """
+    kwargs['hide_parameters'] = True
     kwargs.setdefault('json_serializer', dumps_json_for_db)
     kwargs.setdefault('json_deserializer', JSONCodec.loads)
     return kwargs
@@ -391,7 +392,7 @@ if SQLALCHEMY_DATABASE_URL.startswith('sqlite+sqlcipher://'):
 
     log.info('Connected to encrypted SQLite database using SQLCipher')
 
-elif 'sqlite' in SQLALCHEMY_DATABASE_URL:
+elif make_url(SQLALCHEMY_DATABASE_URL).get_backend_name() == 'sqlite':
     engine = _create_engine(SQLALCHEMY_DATABASE_URL, connect_args={'check_same_thread': False})
 
     def _apply_sqlite_pragmas(dbapi_connection):
@@ -524,7 +525,7 @@ if sys.platform == 'win32' and _is_postgres_url(DATABASE_URL):
 
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-if 'sqlite' in ASYNC_SQLALCHEMY_DATABASE_URL:
+if make_url(ASYNC_SQLALCHEMY_DATABASE_URL).get_backend_name() == 'sqlite':
     # A full pool keeps the database and WAL files open per connection, past the common soft limit of 1024 files.
     # Raise the soft limit to the hard limit, as the Go runtime does at startup.
     if sys.platform != 'win32':

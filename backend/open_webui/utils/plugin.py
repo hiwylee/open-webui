@@ -541,21 +541,17 @@ def install_frontmatter_requirements(requirements: str):
         return
 
     if requirements:
-        try:
-            req_list = [req.strip() for req in requirements.split(',')]
-            new_reqs = [req for req in req_list if req and req not in _installed_requirements]
+        req_list = [req.strip() for req in requirements.split(',')]
+        new_reqs = [req for req in req_list if req and req not in _installed_requirements]
+        if not new_reqs:
+            return
 
-            if not new_reqs:
-                return
-
-            log.info('Installing requirements: %s', ' '.join(new_reqs))
-            subprocess.check_call(
-                [sys.executable, '-m', 'pip', 'install'] + PIP_OPTIONS + new_reqs + PIP_PACKAGE_INDEX_OPTIONS
-            )
-            _installed_requirements.update(new_reqs)
-        except Exception as e:
-            log.error(f'Error installing packages: {" ".join(new_reqs)}')
-            raise e
+        # Requirement URLs and pip exceptions may include credentials.
+        log.info('Installing %d requirements', len(new_reqs))
+        subprocess.check_call(
+            [sys.executable, '-m', 'pip', 'install'] + PIP_OPTIONS + new_reqs + PIP_PACKAGE_INDEX_OPTIONS
+        )
+        _installed_requirements.update(new_reqs)
 
     else:
         log.info('No requirements found in frontmatter.')
@@ -573,13 +569,18 @@ async def install_tool_and_function_dependencies():
         log.info('Tools and Functions are disabled, skipping their dependencies.')
         return
 
-    all_dependencies = ''
+    stage = 'querying active functions'
     try:
         function_list = await Functions.get_functions(active_only=True) if ENABLE_FUNCTIONS else []
+        stage = 'checking tool sandbox'
         # Sandboxed tools cannot use packages, so install none for them.
-        tool_list = (
-            await Tools.get_tools(active_only=True) if ENABLE_TOOLS and await get_tool_sandbox_engine() is None else []
-        )
+        tool_list = []
+        if ENABLE_TOOLS and await get_tool_sandbox_engine() is None:
+            stage = 'querying active tools'
+            tool_list = await Tools.get_tools(active_only=True)
+
+        stage = 'reading dependency metadata'
+        all_dependencies = ''
         for function in function_list:
             frontmatter = extract_frontmatter(upgrade_source(function.content))
             if dependencies := frontmatter.get('requirements'):
@@ -592,6 +593,8 @@ async def install_tool_and_function_dependencies():
                     all_dependencies += f'{dependencies}, '
 
         # `pip install` via subprocess can block for a long time; offload it.
-        await asyncio.to_thread(install_frontmatter_requirements, all_dependencies.strip(', '))
+        if all_dependencies:
+            stage = 'installing packages'
+            await asyncio.to_thread(install_frontmatter_requirements, all_dependencies.strip(', '))
     except Exception as e:
-        log.error(f'Error installing requirements: {e}')
+        log.error('Dependency setup failed while %s (%s)', stage, type(e).__name__)

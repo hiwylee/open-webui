@@ -6,7 +6,7 @@ from sqlalchemy import CheckConstraint, UniqueConstraint
 from sqlalchemy.sql import operators
 
 
-def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False):
+def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False, baseline=False):
     """Reject incompatible tables before recording a baseline. Ignore unrelated tables."""
     dialect = connection.dialect
     if dialect.name != 'oracle' or not metadata.tables:
@@ -96,7 +96,10 @@ def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False):
             dtype, length, unit, precision, scale, nullable, _ = actual.pop(key)
             expected = col.type.compile(dialect=dialect).upper()
             if expected.startswith(('VARCHAR2(', 'VARCHAR(')):
-                valid = dtype == 'VARCHAR2' and length >= col.type.length and unit == 'C'
+                minimum = col.type.length
+                if baseline and (table, key) == ('NOTIFICATION', 'EVENT_KEY'):
+                    minimum = 255  # owui_0002 predates the key widening
+                valid = dtype == 'VARCHAR2' and length >= minimum and unit == 'C'
             elif expected in ('SMALLINT', 'INTEGER', 'NUMBER(19)', 'NUMBER(19, 0)'):
                 minimum = 19 if expected.startswith('NUMBER') else 1 if expected == 'SMALLINT' else 10
                 valid = dtype == 'NUMBER' and scale in (0, None) and (precision or 38) >= minimum

@@ -12,7 +12,7 @@ from open_webui.models.auth_sessions import AuthSession, AuthSessionModel
 from open_webui.models.users import User, UserModel, UserProfileImageResponse, Users, UserStatus
 from open_webui.utils.validate import validate_image_url
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
-from sqlalchemy import JSON, Column, String, Text, delete, func, select, update
+from sqlalchemy import JSON, Column, String, Text, delete, func, literal, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -219,6 +219,15 @@ class AddUserForm(SignupForm):
 # Data-access layer
 
 
+def _credential_matches(db: AsyncSession, column, expected: str | None):
+    """Preserve NULL and compare the entire credential, including Oracle CLOBs."""
+    if expected is None:
+        return column.is_(None)
+    if db.get_bind(mapper=Auth).dialect.name == 'oracle':
+        return func.dbms_lob.compare(column, literal(expected, type_=Text())) == 0
+    return column == expected
+
+
 class AuthsTable:
     """Provides CRUD operations for the Auth ↔ User lifecycle."""
 
@@ -272,8 +281,8 @@ class AuthsTable:
             update(Auth)
             .where(
                 Auth.id == auth.id,
-                Auth.password == auth.password,
-                Auth.session_stamp == auth.session_stamp,
+                _credential_matches(db, Auth.password, auth.password),
+                _credential_matches(db, Auth.session_stamp, auth.session_stamp),
                 revision == expected if expected is not None else revision.is_(None),
             )
             .values(mfa=mfa.model_dump(mode='json'), session_stamp=stamp)
@@ -299,7 +308,7 @@ class AuthsTable:
             update(Auth)
             .where(
                 Auth.id == user_id,
-                Auth.session_stamp == auth.session_stamp,
+                _credential_matches(db, Auth.session_stamp, auth.session_stamp),
                 revision == expected if expected is not None else revision.is_(None),
             )
             .values(session_stamp=str(uuid.uuid4()), mfa=self.clear_mfa_challenges(row.mfa))

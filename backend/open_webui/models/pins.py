@@ -3,6 +3,7 @@ import uuid
 from typing import Literal
 
 from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.oracle_insert import insert_unique
 from pydantic import BaseModel
 from sqlalchemy import BigInteger, Column, Index, Text, UniqueConstraint, and_, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,25 +46,19 @@ class PinTable:
         self, user_id: str, resource_type: str, resource_id: str, db: AsyncSession | None = None
     ) -> bool:
         """Returns whether it was pinned now, and not already."""
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
-        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
         async with get_async_db_context(db) as db:
-            insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
-            pin_id = await db.scalar(
-                insert(ResourcePin)
-                .values(
-                    id=str(uuid.uuid4()),
-                    user_id=user_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    created_at=time.time_ns(),
-                )
-                .on_conflict_do_nothing(index_elements=['user_id', 'resource_type', 'resource_id'])
-                .returning(ResourcePin.id)
+            row = dict(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                created_at=time.time_ns(),
+            )
+            inserted = await insert_unique(
+                db, ResourcePin, ['user_id', 'resource_type', 'resource_id'], [row], ResourcePin.id
             )
             await db.commit()
-            return pin_id is not None
+            return bool(inserted)
 
     async def delete_pin(
         self, user_id: str, resource_type: str, resource_id: str, db: AsyncSession | None = None

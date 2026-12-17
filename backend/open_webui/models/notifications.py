@@ -5,6 +5,7 @@ import time
 from uuid import uuid4
 
 from open_webui.internal.db import Base
+from open_webui.internal.oracle_insert import insert_unique
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, BigInteger, CheckConstraint, Column, Index, Text, UniqueConstraint, delete, func, update
 
@@ -117,19 +118,12 @@ async def insert_notifications(
     recipients = await eligible_recipients(recipients, resource_type, resource_id, actor_id, db=db)
     if not recipients:
         return set()
-    dialect = db.get_bind().dialect.name
-    if dialect == 'postgresql':
-        from sqlalchemy.dialects.postgresql import insert
-    elif dialect == 'sqlite':
-        from sqlalchemy.dialects.sqlite import insert
-    else:
-        raise ValueError('Inbox requires SQLite or PostgreSQL')
     try:
         now = time.time_ns()
-        result = await db.execute(
-            insert(Notification)
-            .on_conflict_do_nothing(index_elements=['user_id', 'event_key'])
-            .returning(Notification.user_id),
+        return await insert_unique(
+            db,
+            Notification,
+            ['user_id', 'event_key'],
             [
                 dict(
                     id=str(uuid4()),
@@ -148,8 +142,8 @@ async def insert_notifications(
                 )
                 for user_id, event_type in recipients.items()
             ],
+            Notification.user_id,
         )
-        return set(result.scalars().all())
     except Exception:
         log.exception('Inbox insertion failed for occurrence %s', event_key)
         raise

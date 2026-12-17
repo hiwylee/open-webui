@@ -54,15 +54,17 @@ def _adopt(connection, metadata, head):
     if VERSION.upper() in tables:
         versions = connection.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalars().all()
         if versions:
+            if versions == ['owui_0002']:
+                verify_oracle_schema(connection, metadata, baseline=True)
             return None
     for legacy in ('pinned_note', 'config_old', 'chatidtag', 'document'):
         if legacy in names:
             raise RuntimeError(f'Legacy table {legacy} found. Review its data before adopting the Oracle baseline.')
     if not names.intersection(t.name.lower() for t in metadata.tables.values()):
         return None
-    if head != 'owui_0002':
+    if head != 'owui_0003':
         raise RuntimeError('Adopt an unversioned schema with the original Oracle baseline before upgrading')
-    missing = verify_oracle_schema(connection, metadata, allow_missing_indexes=True)
+    missing = verify_oracle_schema(connection, metadata, allow_missing_indexes=True, baseline=True)
     log.info('Verified existing Oracle ORM tables before baseline adoption')
     return missing
 
@@ -102,12 +104,14 @@ def run_oracle_migrations(context):
             _check_owner(connection)
             missing = _adopt(connection, metadata, head)
             connection.commit()
-            verified = missing == set()
+            verified = False
 
             def check_head(*, heads, **kwargs):
                 # Alembic invokes this inside the transaction that records
                 # the revision. Only the head must match the current ORM.
                 nonlocal verified
+                if set(heads) == {'owui_0002'} and missing != set():
+                    verify_oracle_schema(connection, metadata, baseline=True)
                 if not verified and set(heads) == {head}:
                     verify_oracle_schema(connection, metadata)
                     verified = True

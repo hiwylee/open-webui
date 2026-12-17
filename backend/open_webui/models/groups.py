@@ -232,6 +232,13 @@ def group_user_memberships(group_ids, include_inherited=False):
     )
 
 
+async def lock_oracle_hierarchy(db, model):
+    """Serialize parent validation and mutation until this transaction ends."""
+    connection = await db.connection()
+    target = connection.dialect.identifier_preparer.format_table(model.__table__)
+    await connection.exec_driver_sql(f'LOCK TABLE {target} IN EXCLUSIVE MODE WAIT 15')
+
+
 @asynccontextmanager
 async def hierarchy_transaction():
     # Own the session: callers may already have an unrelated read transaction.
@@ -241,8 +248,10 @@ async def hierarchy_transaction():
                 await db.execute(text('BEGIN IMMEDIATE'))
             elif db.bind.dialect.name == 'postgresql':
                 await db.execute(text('SELECT pg_advisory_xact_lock(731947205)'))
+            elif db.bind.dialect.name == 'oracle':
+                await lock_oracle_hierarchy(db, Group)
             else:
-                raise RuntimeError('Group hierarchy requires SQLite or PostgreSQL')
+                raise RuntimeError('Group hierarchy requires SQLite, PostgreSQL or Oracle')
             yield db
             await db.commit()
         except Exception:

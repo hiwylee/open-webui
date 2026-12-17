@@ -717,7 +717,7 @@ async def initialize_runtime_config(app: FastAPI):
                     log.error(
                         'Error adding OAuth client for MCP tool server %s: %s',
                         server_id,
-                        f'{type(e).__name__}: {e}' if str(e) else type(e).__name__,
+                        type(e).__name__,
                     )
 
     app.state.EMBEDDING_FUNCTION = None
@@ -2908,7 +2908,11 @@ async def register_client(request, client_id: str) -> bool:
     connection = None
     connection_idx = None
 
-    tool_server_connections = await Config.get('tool_server.connections', []) or []
+    try:
+        tool_server_connections = await Config.get('tool_server.connections', []) or []
+    except Exception as e:
+        log.error('Failed to read OAuth tool server configuration (%s)', type(e).__name__)
+        return False
     for idx, conn in enumerate(tool_server_connections):
         if conn.get('type', 'openapi') == server_type:
             info = conn.get('info') or {}
@@ -2974,7 +2978,7 @@ async def register_client(request, client_id: str) -> bool:
         log.error(
             'OAuth client re-registration failed for %s: %s',
             client_id,
-            f'{type(e).__name__}: {e}' if str(e) else type(e).__name__,
+            type(e).__name__,
         )
         return False
 
@@ -2989,14 +2993,18 @@ async def register_client(request, client_id: str) -> bool:
         }
         await Config.upsert({'tool_server.connections': connections})
     except Exception as e:
-        log.error(f'Failed to persist updated OAuth client info for tool server {client_id}: {e}')
+        log.error('Failed to persist OAuth tool server configuration (%s)', type(e).__name__)
         return False
 
-    oauth_client_manager.remove_client(client_id)
-    oauth_client_info = OAuthClientInformationFull(
-        **apply_connection_oauth_options(connection, oauth_client_info.model_dump(mode='json'))
-    )
-    oauth_client_manager.add_client(client_id, oauth_client_info)
+    try:
+        oauth_client_info = OAuthClientInformationFull(
+            **apply_connection_oauth_options(connection, oauth_client_info.model_dump(mode='json'))
+        )
+        oauth_client_manager.remove_client(client_id)
+        oauth_client_manager.add_client(client_id, oauth_client_info)
+    except Exception as e:
+        log.error('Failed to activate updated OAuth client (%s)', type(e).__name__)
+        return False
     log.info('Re-registered OAuth client %s for tool server', client_id)
     return True
 

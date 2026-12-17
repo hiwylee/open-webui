@@ -67,10 +67,11 @@ def _get_engine_connectable():
             cipher_conn.execute(f"PRAGMA key = '{DATABASE_PASSWORD}'")
             return cipher_conn
 
-        return create_engine('sqlite://', creator=_sqlite_cipher_creator, echo=False)
+        return create_engine('sqlite://', creator=_sqlite_cipher_creator, echo=False, hide_parameters=True)
     return engine_from_config(
         alembic_config.get_section(alembic_config.config_ini_section, {}),
         prefix='sqlalchemy.',
+        hide_parameters=True,
         poolclass=pool.NullPool,
     )
 

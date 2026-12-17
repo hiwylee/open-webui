@@ -29,6 +29,7 @@ from sqlalchemy import (
     UniqueConstraint,
     delete,
     func,
+    literal_column,
     or_,
     select,
     update,
@@ -40,6 +41,18 @@ log = logging.getLogger(__name__)
 
 # Columns the knowledge base list may be ordered by; anything else falls back to the default.
 KNOWLEDGE_SORTABLE_FIELDS = {'name', 'created_at', 'updated_at'}
+
+
+def _searchable_content(db):
+    if db.bind.dialect.name == 'oracle':
+        # JSON_VALUE returns VARCHAR2(4000) by default and silently yields NULL
+        # for larger values. Extract the entire CLOB before limiting characters.
+        content = func.json_value(File.data, literal_column("'$.content' RETURNING CLOB"), type_=Text())
+    else:
+        # Keep PostgreSQL ->> rather than casting JSON to text (#24670).
+        content = File.data['content'].as_string()
+    return func.substr(content, 1, FILE_CONTENT_SEARCH_MAX_CHARS)
+
 
 # Knowledge DB Schema
 # Let what was gathered here outlast the one who gathered it,
@@ -423,11 +436,7 @@ class KnowledgeTable:
                     q = filter.get('query')
                     if q:
                         if filter.get('include_content'):
-                            # Use ->> (as_string) instead of CAST(-> AS TEXT)
-                            # to avoid PostgreSQL "invalid memory alloc request
-                            # size" on large extracted-content rows (#24670).
-                            content_text = File.data['content'].as_string()
-                            content_text = func.substr(content_text, 1, FILE_CONTENT_SEARCH_MAX_CHARS)
+                            content_text = _searchable_content(db)
                             search_filter = or_(
                                 File.filename.ilike(f'%{q}%'),
                                 content_text.ilike(f'%{q}%'),
@@ -599,11 +608,7 @@ class KnowledgeTable:
                     query_key = filter.get('query')
                     if query_key:
                         if filter.get('include_content'):
-                            # Use ->> (as_string) instead of CAST(-> AS TEXT)
-                            # to avoid PostgreSQL memory allocation failures on
-                            # large content (#24670).
-                            content_text = File.data['content'].as_string()
-                            content_text = func.substr(content_text, 1, FILE_CONTENT_SEARCH_MAX_CHARS)
+                            content_text = _searchable_content(db)
                             stmt = stmt.filter(
                                 or_(
                                     File.filename.ilike(f'%{query_key}%'),

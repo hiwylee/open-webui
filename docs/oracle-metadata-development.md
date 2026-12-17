@@ -21,11 +21,11 @@ EMBEDDING_ENGINE=
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 ```
 
-Mount the Wallet read-only at the path seen by the container. Leave `DATABASE_USER` and `DATABASE_PASSWORD` unset when using the same credentials for both backends. The metadata helper prioritizes them over the Oracle-specific variables. Keep secrets outside source control and images. Never run the service as ADMIN.
+Mount the Wallet read-only at the path seen by the container. Leave `DATABASE_USER` and `DATABASE_PASSWORD` unset when using the same credentials for both backends. For a separate metadata account set both values. Partial pairs are rejected. Both clients share the Wallet and DSN. Keep secrets outside source control and images. Never run the service as ADMIN.
 
 ### Schema setup and compatibility
 
-Set `ENABLE_DB_MIGRATIONS=true` for a dedicated Oracle owner. The service uses its own Alembic graph in `migrations_oracle`, with 60 tables at `owui_0001` and 87 explicit indexes at `owui_0002`. Allow two concurrent connections, CREATE SESSION, CREATE TABLE, enough tablespace quota and permission to create indexes on the schema's tables. A separate guard session holds the migration lock across implicit DDL commits. The owner must match `DATABASE_SCHEMA` if configured. For a separate runtime user, run the upgrade as the owner before deployment, then disable startup migrations for the runtime account.
+Set `ENABLE_DB_MIGRATIONS=true` for a dedicated Oracle owner. The service uses its own Alembic graph in `migrations_oracle`, with 60 tables at `owui_0001` and 87 explicit indexes at `owui_0002`. Revision `owui_0003` widens `notification.event_key` to VARCHAR2(512 CHAR) and preserves existing keys. Allow two concurrent connections, CREATE SESSION, CREATE TABLE, enough tablespace quota and permission to create indexes on the schema's tables. A separate guard session holds the migration lock across implicit DDL commits. The owner must match `DATABASE_SCHEMA` if configured. For a separate runtime user, run the upgrade as the owner before deployment, then disable startup migrations for the runtime account.
 
 From the backend directory with the same runtime environment:
 
@@ -36,7 +36,9 @@ python -m alembic -c open_webui/alembic-oracle.ini upgrade head
 
 Back up existing schemas before adoption. The verifier compares model tables, columns, keys and indexes against the Oracle catalog. Compatible unversioned tables are retained. Missing ordinary indexes can be created during adoption. Conflicting definitions, missing tables, legacy migration records and unknown revisions require manual review. A failed operation can leave the lock table or partially committed DDL. Do not stamp the database or remove existing objects to suppress errors.
 
-The fork configures both the synchronous startup engine and asynchronous request engine. Oracle-specific mappings handle quoted names, bounded key columns, CLOB-backed JSON, JSON path access and Boolean predicates. Config writes use MERGE. Group and team queries use recursive UNION ALL with cycle detection and deduplication. Check long keys and JSON expressions against your dataset before deployment.
+The fork configures both the synchronous startup engine and asynchronous request engine. Oracle-specific mappings handle quoted names, bounded key columns, CLOB-backed JSON, JSON path access and Boolean predicates. Config writes use MERGE. Group and team queries use recursive UNION ALL with cycle detection and deduplication. Group and team hierarchy changes use an exclusive table lock with a 15-second wait. Verify these operations as the runtime account before enabling cross-schema writes. Avoid granting broad system privileges to resolve a lock failure.
+
+Oracle checks the JSON type of the internal chat flag. Store a Boolean. The string "true" does not count as true on Oracle or SQLite and may be coerced to true on PostgreSQL. Knowledge searches extract the body as a CLOB before applying the search window.
 
 ### SQLite rehearsal
 

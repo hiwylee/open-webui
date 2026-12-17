@@ -5,7 +5,7 @@ from typing import Literal, Optional
 
 from open_webui.internal.db import Base, get_async_db_context, recursive_union
 from open_webui.models.access_grants import AccessGrant
-from open_webui.models.groups import refresh_group_sessions
+from open_webui.models.groups import lock_oracle_hierarchy, refresh_group_sessions
 from open_webui.models.users import User
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import (
@@ -354,6 +354,8 @@ class TeamsTable:
         """Create a team owned by its creator. Under a parent, the creator also joins every ancestor."""
         now = int(time.time())
         async with get_async_db_context(db) as db:
+            if db.bind.dialect.name == 'oracle':
+                await lock_oracle_hierarchy(db, Team)
             if form_data.parent_id and not await db.get(Team, form_data.parent_id):
                 raise TeamMembershipError('Parent team not found.')
             await check_identifier(db, form_data.identifier)
@@ -652,6 +654,8 @@ class TeamsTable:
         now = int(time.time())
         joined = set()
         async with get_async_db_context(db) as db:
+            if db.bind.dialect.name == 'oracle':
+                await lock_oracle_hierarchy(db, Team)
             team = await db.get(Team, id)
             if team is None:
                 return None
@@ -728,6 +732,8 @@ class TeamsTable:
         keep their owners: the deleted team's owners, who owned them through it, become their owners."""
         now = int(time.time())
         async with get_async_db_context(db) as db:
+            if db.bind.dialect.name == 'oracle':
+                await lock_oracle_hierarchy(db, Team)
             team = await db.get(Team, id)
             if team is None:
                 return False

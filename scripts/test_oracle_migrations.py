@@ -59,7 +59,7 @@ def main():
 
     run('-c', 'import open_webui.config')
     with engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalar_one() == 'owui_0002'
+        assert conn.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalar_one() == 'owui_0003'
         assert conn.exec_driver_sql("SELECT updated_at FROM config WHERE key='probe'").scalar_one() == 123
         assert conn.exec_driver_sql('SELECT count(*) FROM user_tables').scalar_one() == 62
     print('PASS Oracle phase recovery, concurrent startup, repeat startup and data preservation')

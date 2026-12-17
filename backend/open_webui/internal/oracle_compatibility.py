@@ -8,9 +8,15 @@ from sqlalchemy.sql import quoted_name
 
 
 def wallet_args():
+    # Credentials are a pair. Never fill one half from the vector-store account.
+    user, password = os.getenv('DATABASE_USER'), os.getenv('DATABASE_PASSWORD')
+    if user is None and password is None:
+        user, password = os.getenv('ORACLE_DB_USER'), os.getenv('ORACLE_DB_PASSWORD')
+    elif not user or not password:
+        raise ValueError('Set DATABASE_USER and DATABASE_PASSWORD together or omit both')
     args = {
-        'user': os.getenv('DATABASE_USER') or os.getenv('ORACLE_DB_USER'),
-        'password': os.getenv('DATABASE_PASSWORD') or os.getenv('ORACLE_DB_PASSWORD'),
+        'user': user,
+        'password': password,
         'dsn': os.getenv('ORACLE_DB_DSN'),
         'config_dir': os.getenv('ORACLE_WALLET_DIR'),
     }
@@ -43,8 +49,11 @@ class _OracleJSONPath:
         return func.json_value(self.column, literal(self.path, literal_execute=True), type_=String())
 
     def as_boolean(self):
+        # JSON_VALUE alone returns the same string for true and "true".
+        kind = func.json_value(self.column, literal(self.path + '.type()', literal_execute=True))
         scalar = self.as_string()
-        return type_coerce(case((scalar == 'true', 1), (scalar == 'false', 0)), _OracleBoolean())
+        value = case((kind == 'boolean', case((scalar == 'true', 1), (scalar == 'false', 0))))
+        return type_coerce(value, _OracleBoolean())
 
 
 class _OracleBoolean(Boolean):
@@ -115,7 +124,9 @@ def configure_metadata(metadata, json_field):
                 column.type = _OracleBoolean()
             elif isinstance(column.type, String) and column.type.length is None:
                 # Composite indexes must fit in an Oracle index block. Keep long payloads as LOBs.
-                if column in keys or column.foreign_keys or column.name.endswith(('_id', '_type')):
+                if table.name == 'notification' and column.name == 'event_key':
+                    column.type = String(512)
+                elif column in keys or column.foreign_keys or column.name.endswith(('_id', '_type')):
                     column.type = String(255)
                 elif not isinstance(column.type, Text) or column.name in {
                     'name', 'type', 'role', 'status', 'resource_type', 'archived_by', 'deleted_by', 'invited_by'

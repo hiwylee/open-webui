@@ -56,6 +56,7 @@ Open WebUI 0.14.1의 커밋 `0990440f1`에서 `backend/open_webui/migrations/ver
 |---|---|
 | [owui_0001](../backend/open_webui/migrations_oracle/versions/owui_0001_tables.py) | 0.14.1 기준으로 고정한 테이블 DDL 60개를 실행한다. |
 | [owui_0002](../backend/open_webui/migrations_oracle/versions/owui_0002_indexes.py) | 인덱스 DDL 87개를 실행하고 기준 구조를 검증한다. 기본 키와 유일 제약에서 자동으로 생성되는 인덱스는 이 수에 포함되지 않는다. |
+| [owui_0003](../backend/open_webui/migrations_oracle/versions/owui_0003_notification_event_key.py) | 기존 알림 키의 문자 단위와 자료형을 확인하고 512자 미만이면 확장한다. 이미 확장된 컬럼은 유지한다. |
 
 [실행 모듈](../backend/open_webui/internal/oracle_migrations.py)은 다음 절차로 기동한다.
 
@@ -77,7 +78,7 @@ cd backend
 ENABLE_DB_MIGRATIONS=false python -m alembic -c open_webui/alembic-oracle.ini upgrade head
 ```
 
-소유자 세션에서 다음 결과가 한 행이고 현재 리비전이 `owui_0002`인지 확인한다. 다시 기동해 버전과 주요 데이터가 유지되는지 확인한다.
+소유자 세션에서 다음 결과가 한 행이고 현재 리비전이 `owui_0003`인지 확인한다. 다시 기동해 버전과 주요 데이터가 유지되는지 확인한다.
 
 ```sql
 SELECT version_num FROM owui_oracle_version;
@@ -89,7 +90,7 @@ SELECT version_num FROM owui_oracle_version;
 
 1. upstream을 동기화할 때 `7d2f4b9c1e60` 이후의 DDL과 데이터 변환을 대조한다. 기존 두 리비전의 고정 DDL을 수정하지 않는다.
 2. 최종 구조는 Alembic의 `on_version_apply`에서 현재 head를 기록하는 트랜잭션 안에서 검사한다. 재기동 시에도 구조를 확인한다. 새 Oracle 리비전을 추가한 뒤에는 무버전 스키마를 우선 기존 기준 버전에서 채택하고 업데이트한다. 실행 모듈의 upstream head 검사도 검토한 뒤 갱신한다.
-3. `backend`에서 `python -m alembic -c open_webui/alembic-oracle.ini revision --rev-id owui_0003 -m "describe change"`로 새 파일을 생성한다. 부모가 `owui_0002`인지 확인하고 Oracle DDL과 데이터 변환, 검증, 복구 정책을 명시한다. 기존 이력과 동일한 번호를 재사용하지 않는다.
+3. `backend`에서 `python -m alembic -c open_webui/alembic-oracle.ini revision --rev-id owui_0004 -m "describe change"`로 새 파일을 생성한다. 부모가 `owui_0003`인지 확인하고 Oracle DDL과 데이터 변환, 검증, 복구 정책을 명시한다. 기존 이력과 동일한 번호를 재사용하지 않는다.
 4. 빈 설치, 기존 버전 업그레이드, 무버전 기준 구조 채택, 중도 실패, 재기동, 동시 실행을 모두 시험한다. 앱 데이터뿐 아니라 버전 행과 소유자를 확인하고 SQLite·PostgreSQL 기존 경로의 회귀 여부도 점검한다.
 
 
