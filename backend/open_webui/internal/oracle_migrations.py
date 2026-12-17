@@ -62,7 +62,7 @@ def _adopt(connection, metadata, head):
             raise RuntimeError(f'Legacy table {legacy} found. Review its data before adopting the Oracle baseline.')
     if not names.intersection(t.name.lower() for t in metadata.tables.values()):
         return None
-    if head != 'owui_0004':
+    if head != 'owui_0005':
         raise RuntimeError('Adopt an unversioned schema with the original Oracle baseline before upgrading')
     missing = verify_oracle_schema(connection, metadata, allow_missing_indexes=True, baseline=True)
     log.info('Verified existing Oracle ORM tables before baseline adoption')
@@ -94,7 +94,7 @@ def run_oracle_migrations(context):
     if action != 'upgrade' and not context.config.attributes.get('oracle_startup'):
         raise RuntimeError('Oracle migration supports online upgrade and current only')
     upstream = ScriptDirectory(str(OPEN_WEBUI_DIR / 'migrations')).get_current_head()
-    if upstream != 'b2f9a8126d37':
+    if upstream != 'f83db73206ad':
         raise RuntimeError('New upstream migrations detected. Review the Oracle revision chain before startup.')
     head = context.get_head_revision()
     with engine.connect() as guard:

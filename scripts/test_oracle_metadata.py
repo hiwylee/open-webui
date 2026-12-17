@@ -101,6 +101,8 @@ async def main():
         return False
 
     assert await Groups.sync_oauth_memberships(ids[0], 'provider', ['그룹' + key], blocked) == (set(), {key})
+    assert await Groups.sync_oauth_memberships(ids[0], 'other', ['그룹' + key], blocked) == (set(), set())
+    assert await Groups.sync_oauth_memberships(ids[0], 'other', None, blocked) is None
     assert await Groups.sync_oauth_memberships(ids[0], 'other', [], blocked) == (set(), set())
     assert await Groups.sync_oauth_memberships(ids[0], 'provider', None, blocked) is None
     async with get_async_db() as db:
@@ -130,10 +132,13 @@ async def main():
         await asyncio.wait_for(waiting, 5)
         await second.rollback()
 
-    if await Config.get('user.permissions.chat.edit') is not None:
-        raise RuntimeError('Expected a disposable owner without flattened permission settings')
-    if await Config.get('user.permissions') not in (None, {'chat': {'keep': True, 'edit': False}}):
-        raise RuntimeError('Unexpected existing permission settings')
+    async with get_async_db() as db:
+        # Config.get also returns runtime defaults even when the database has no row.
+        if await db.get(Config, 'user.permissions.chat.edit') is not None:
+            raise RuntimeError('Expected a disposable owner without flattened permission settings')
+        settings = await db.get(Config, 'user.permissions')
+        if settings is not None and settings.value != {'chat': {'keep': True, 'edit': False}}:
+            raise RuntimeError('Unexpected existing permission settings')
     await Config.upsert({'user.permissions': {'chat': {'keep': True}}, 'user.permissions.chat.edit': False})
     await Config.repair_config_rows()
     assert await Config.get('user.permissions') == {'chat': {'keep': True, 'edit': False}}

@@ -178,7 +178,7 @@ async def build_tool_server_headers(
             oauth_server_id = splits[-1] if len(splits) > 1 else server_id
             connection_type = connection.get('type', 'openapi')
             oauth_token = await request.app.state.oauth_client_manager.get_oauth_token(
-                user.id, f'{connection_type}:{oauth_server_id}', force_refresh=refresh
+                user.id, f'{connection_type}:{oauth_server_id}', force_refresh=refresh, connection=connection
             )
             if oauth_token:
                 headers.update(bearer_auth_header(oauth_token.get('access_token', '')))

@@ -1843,15 +1843,4 @@ async def token_exchange(
         token_claims=token_claims,
         db=db,
     )
-    if await Config.get('oauth.enable_group_mapping'):
-        await oauth_manager.update_user_groups(
-            provider=provider,
-            request=request,
-            user=user,
-            user_data=user_data,
-            default_permissions=await Config.get('user.permissions'),
-            token_claims=token_claims,
-            db=db,
-        )
-
     return await create_signin_response(request, user, db, source='oauth')

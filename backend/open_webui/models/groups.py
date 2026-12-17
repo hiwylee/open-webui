@@ -92,8 +92,22 @@ class GroupMember(Base):
     )
     user_id = Column(Text, nullable=False)
     oauth_provider = Column(String(255), nullable=True)
+    # NULL primary provider denotes a manual or unattributed grant. Additional
+    # providers may coexist with it without changing the effective membership.
+    extra_oauth_providers = Column(JSON, nullable=True)
     created_at = Column(BigInteger, nullable=True)
     updated_at = Column(BigInteger, nullable=True)
+
+    def provider_grants(self):
+        providers = set(self.extra_oauth_providers or [])
+        if self.oauth_provider:
+            providers.add(self.oauth_provider)
+        return providers
+
+    def set_grants(self, providers, *, manual):
+        ordered = sorted(providers)
+        self.oauth_provider = None if manual else ordered.pop(0)
+        self.extra_oauth_providers = ordered or None
 
 
 class GroupMemberModel(BaseModel):
@@ -708,25 +722,36 @@ class GroupTable:
         async with hierarchy_transaction() as session:
             groups = {gid: name for gid, name in await session.execute(select(Group.id, Group.name))
                       if not blocked(name)}
-            grants = dict((await session.execute(
-                select(GroupMember.group_id, GroupMember.oauth_provider).where(GroupMember.user_id == user_id)
-            )).all())
-            managed = {gid for gid in groups if grants.get(gid) == provider}
+            grants = {
+                grant.group_id: grant for grant in await session.scalars(
+                    select(GroupMember).where(GroupMember.user_id == user_id)
+                )
+            }
+            managed = {gid for gid, grant in grants.items() if gid in groups and provider in grant.provider_grants()}
             if names is None:
-                # Unreadable claims cannot establish whether a managed grant is still valid.
                 return None if managed else (set(), set())
             requested = set(names)
             target = {gid for gid, name in groups.items() if name in requested}
-            removed, added = managed - target, target - grants.keys()
+            removed, added = set(), target - grants.keys()
             now = int(time.time())
-            if removed:
-                await session.execute(delete(GroupMember).where(
-                    GroupMember.user_id == user_id, GroupMember.oauth_provider == provider,
-                    GroupMember.group_id.in_(removed),
-                ))
-            for gid in added:
-                session.add(GroupMember(id=str(uuid.uuid4()), group_id=gid, user_id=user_id,
-                                        oauth_provider=provider, created_at=now, updated_at=now))
+            for gid in managed ^ target:
+                grant = grants.get(gid)
+                if grant is None:
+                    session.add(GroupMember(id=str(uuid.uuid4()), group_id=gid, user_id=user_id,
+                                            oauth_provider=provider, created_at=now, updated_at=now))
+                    continue
+                providers = grant.provider_grants()
+                if gid in target:
+                    providers.add(provider)
+                else:
+                    providers.remove(provider)
+                manual = grant.oauth_provider is None
+                if not providers and not manual:
+                    await session.delete(grant)
+                    removed.add(gid)
+                else:
+                    grant.set_grants(providers, manual=manual)
+                    grant.updated_at = now
             if removed or added:
                 await session.execute(update(Group).where(Group.id.in_(removed | added)).values(updated_at=now))
         if removed or added:
@@ -742,11 +767,17 @@ class GroupTable:
                 raise GroupHierarchyError('Group not found.', 404)
             if not user_ids:
                 return GroupModel.model_validate(group)
-            previous = set(
-                (await session.execute(select(GroupMember.user_id).where(GroupMember.group_id == id))).scalars()
-            )
-            added = set(user_ids or []) - previous
+            previous = {
+                grant.user_id: grant for grant in await session.scalars(
+                    select(GroupMember).where(GroupMember.group_id == id, GroupMember.user_id.in_(user_ids))
+                )
+            }
+            added = set(user_ids) - previous.keys()
             now = int(time.time())
+            for grant in previous.values():
+                if grant.oauth_provider:
+                    grant.set_grants(grant.provider_grants(), manual=True)
+                    grant.updated_at = now
             session.add_all(
                 [
                     GroupMember(id=str(uuid.uuid4()), group_id=id, user_id=uid, created_at=now, updated_at=now)

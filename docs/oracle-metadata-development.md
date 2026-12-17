@@ -26,7 +26,7 @@ Mount the Wallet read-only at the path seen by the container. Leave `DATABASE_US
 
 ### Schema setup and compatibility
 
-Set `ENABLE_DB_MIGRATIONS=true` for a dedicated Oracle owner. The service uses its own Alembic graph in `migrations_oracle`, with 60 tables at `owui_0001` and 87 explicit indexes at `owui_0002`. Revision `owui_0003` widens `notification.event_key` to VARCHAR2(512 CHAR) and preserves existing keys. Revision `owui_0004` adds the nullable `group_member.oauth_provider` column. Allow two concurrent connections, CREATE SESSION, CREATE TABLE, enough tablespace quota and permission to create indexes on the schema's tables. A separate guard session holds the migration lock across implicit DDL commits. The owner must match `DATABASE_SCHEMA` if configured. For a separate runtime user, run the upgrade as the owner before deployment, then disable startup migrations for the runtime account.
+Set `ENABLE_DB_MIGRATIONS=true` for a dedicated Oracle owner. The service uses its own Alembic graph in `migrations_oracle`, with 60 tables at `owui_0001` and 87 explicit indexes at `owui_0002`. Revision `owui_0003` widens `notification.event_key` to VARCHAR2(512 CHAR) and preserves existing keys. Revision `owui_0004` adds the nullable `group_member.oauth_provider` column. Revision `owui_0005` stores additional OAuth grants in `group_member.extra_oauth_providers`. Allow two concurrent connections, CREATE SESSION, CREATE TABLE, enough tablespace quota and permission to create indexes on the schema's tables. A separate guard session holds the migration lock across implicit DDL commits. The owner must match `DATABASE_SCHEMA` if configured. For a separate runtime user, run the upgrade as the owner before deployment, then disable startup migrations for the runtime account.
 
 From the backend directory with the same runtime environment:
 
@@ -47,11 +47,18 @@ Oracle compares webhook tokens in full. Chat titles, note titles and knowledge f
 
 ### OAuth and webhook deployment
 
-Upgrade the schema before enabling the new workers. SQLite and PostgreSQL apply `b2f9a8126d37` after `7d2f4b9c1e60`. Oracle applies `owui_0004`. New OAuth grants record the provider. Existing rows keep a null provider because their source cannot be inferred. Review existing access against the IdP before rollout. Remove obsolete grants manually and re-provision confirmed IdP grants through login so future revocations apply.
+Stop old workers before upgrading. SQLite and PostgreSQL apply `b2f9a8126d37` and `f83db73206ad` after `7d2f4b9c1e60`. Oracle applies `owui_0004` and `owui_0005`. Each direct membership may have a manual grant and multiple OAuth providers. Removing a provider only removes access when no other grant remains. Unreadable claims prevent browser login and token exchange when the provider has unblocked grants to verify. An explicit empty array revokes that provider’s unblocked grants.
 
-An explicit empty group array revokes only grants from that provider. Manual, unattributed, other-provider and blocked memberships are preserved. An unreadable claim prevents browser login and token exchange when that provider has unblocked grants to verify. Include groups outside synchronization in `OAUTH_BLOCKED_GROUPS`.
+Pre-upgrade memberships have no reliable source. A subsequent login cannot prove that a local grant should be discarded. Before rollout, back up the schema and reconcile these rows against administrator records and IdP assignments. Run from the repository root with `PYTHONPATH=backend` and the intended runtime database settings. Keep the CSV files private.
 
-The webhook URL contains a credential. Application access and audit logs mask the token. Configure equivalent redaction on proxies and monitoring systems. Rotate tokens that may have appeared in historical logs.
+1. Run `python scripts/reconcile_oauth_memberships.py > inventory.csv`. Review the membership, group and user IDs. Remove obsolete access through administration. Keep manual grants and uncertain rows out of the import.
+2. Create `reviewed.csv` with the same header. Include only confirmed OAuth-only memberships and fill `provider` with the exact configured provider key. The import retains any additional provider grants already recorded.
+3. Run `python scripts/reconcile_oauth_memberships.py --reviewed reviewed.csv` to validate. Add `--apply` to commit in one transaction. A stale ID, changed owner or duplicate aborts the batch. The tool assigns provenance only. It does not contact an IdP or revoke an existing session.
+4. Verify removal on a test account by signing in with an explicit empty group list. Check other-provider and manual access separately. A remaining unattributed row continues to grant access until reviewed.
+
+Reconnect MCP OAuth clients after upgrade. Legacy tokens lack a destination binding. Connector URL or registration changes invalidate existing grants for use by that connector. A changed token endpoint also blocks refresh. Disabled or inaccessible connections cannot start authorization.
+
+Webhook paths are excluded from FastAPI tracing and masked in application access and audit logs. Configure equivalent redaction on proxies and external monitoring systems. Rotate tokens that may have appeared in historical logs or traces.
 
 ### Regression tests
 

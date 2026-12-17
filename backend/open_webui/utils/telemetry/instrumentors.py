@@ -1,4 +1,5 @@
 import logging
+import os
 import traceback
 from typing import Collection, Union
 
@@ -158,6 +159,12 @@ def aiohttp_response_hook(span: Span, response: Union[TraceRequestExceptionParam
         span.set_attribute(SpanAttributes.ERROR_MESSAGE, str(response.exception))
 
 
+def fastapi_excluded_urls():
+    # Exclude before ASGI collects url.full, url.path or http.target.
+    configured = os.getenv('OTEL_PYTHON_FASTAPI_EXCLUDED_URLS') or os.getenv('OTEL_PYTHON_EXCLUDED_URLS', '')
+    return ','.join(filter(None, (configured, r'/channels/webhooks/')))
+
+
 class Instrumentor(BaseInstrumentor):
     """
     Instrument OT
@@ -171,7 +178,7 @@ class Instrumentor(BaseInstrumentor):
         return []
 
     def _instrument(self, **kwargs):
-        FastAPIInstrumentor.instrument_app(app=self.app)
+        FastAPIInstrumentor.instrument_app(app=self.app, excluded_urls=fastapi_excluded_urls())
         SQLAlchemyInstrumentor().instrument(engine=self.db_engine)
         RedisInstrumentor().instrument(request_hook=redis_request_hook)
         RequestsInstrumentor().instrument(request_hook=requests_hook, response_hook=response_hook)

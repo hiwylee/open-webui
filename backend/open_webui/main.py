@@ -295,6 +295,7 @@ from open_webui.utils.oauth import (
     OAuthClientManager,
     OAuthManager,
     apply_connection_oauth_options,
+    authorized_mcp_connection,
     decrypt_data,
     encrypt_data,
     get_client_id_metadata_document,
@@ -2900,32 +2901,17 @@ except Exception as e:
     )
 
 
-async def register_client(request, client_id: str) -> bool:
+async def register_client(request, client_id: str, user) -> bool:
     if not ENABLE_TOOL_SERVERS:
         raise HTTPException(status_code=403, detail='Tool servers are disabled')
-
-    server_type, server_id = client_id.split(':', 1)
-
-    connection = None
-    connection_idx = None
 
     try:
         tool_server_connections = await Config.get('tool_server.connections', []) or []
     except Exception as e:
         log.error('Failed to read OAuth tool server configuration (%s)', type(e).__name__)
         return False
-    for idx, conn in enumerate(tool_server_connections):
-        if conn.get('type', 'openapi') == server_type:
-            info = conn.get('info') or {}
-            if info.get('id') == server_id:
-                connection = conn
-                connection_idx = idx
-                break
-
-    if connection is None or connection_idx is None:
-        log.warning(f'Unable to locate MCP tool server configuration for client {client_id} during re-registration')
-        return False
-
+    connection = await authorized_mcp_connection(client_id, user, tool_server_connections)
+    connection_idx = tool_server_connections.index(connection)
     server_url = connection.get('url')
     auth_type = connection.get('auth_type', 'none')
     if auth_type not in ('oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'):
@@ -2997,7 +2983,8 @@ async def register_client(request, client_id: str) -> bool:
         if not await Config.replace_if_unchanged('tool_server.connections', tool_server_connections, connections):
             # Another worker may already have renewed this registration. The caller
             # preflights the latest client again before redirecting the user.
-            return await oauth_client_manager.ensure_client_from_config(client_id) is not None
+            latest = await authorized_mcp_connection(client_id, user)
+            return await oauth_client_manager.ensure_client_from_config(client_id, expected=latest) is not None
     except Exception as e:
         log.error('Failed to persist OAuth tool server configuration (%s)', type(e).__name__)
         return False
@@ -3027,7 +3014,8 @@ async def oauth_client_authorize(
     if not ENABLE_TOOL_SERVERS:
         raise HTTPException(status_code=403, detail='Tool servers are disabled')
 
-    client, client_info = await oauth_client_manager.get_client_pair(client_id)
+    connection = await authorized_mcp_connection(client_id, user)
+    client, client_info = await oauth_client_manager.get_client_pair(client_id, expected=connection)
     if client is None or client_info is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
@@ -3037,14 +3025,15 @@ async def oauth_client_authorize(
             client_id,
         )
 
-        registered = await register_client(request, client_id)
+        registered = await register_client(request, client_id, user)
         if not registered:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail='Failed to re-register OAuth client',
             )
 
-        client, client_info = await oauth_client_manager.get_client_pair(client_id)
+        connection = await authorized_mcp_connection(client_id, user)
+        client, client_info = await oauth_client_manager.get_client_pair(client_id, expected=connection)
         if client is None or client_info is None:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

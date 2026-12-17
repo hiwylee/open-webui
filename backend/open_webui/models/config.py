@@ -61,7 +61,7 @@ API_CONFIG_FIELDS = (
 )
 
 
-def _split_api_config_fragment(fragment: str) -> tuple[str, list[str]] | None:
+def _split_api_config_fragment(fragment: str, known_keys=()) -> tuple[str, list[str]] | None:
     if not fragment:
         return None
 
@@ -69,21 +69,19 @@ def _split_api_config_fragment(fragment: str) -> tuple[str, list[str]] | None:
     if first.isdigit() and rest:
         return first, rest.split('.')
 
-    match: tuple[int, str] | None = None
-    for field in API_CONFIG_FIELDS:
-        marker = f'.{field}'
-        marker_index = fragment.rfind(marker)
-        if marker_index != -1 and (match is None or marker_index > match[0]):
-            match = (marker_index, field)
-
-    if match:
-        marker_index, field = match
-        connection_key = fragment[:marker_index]
-        field_path = fragment[marker_index + 1 :]
-        if connection_key:
-            return connection_key, field_path.split('.')
-
-    return None
+    # A URL or a nested header name can itself contain a field name.
+    candidates = []
+    for index, char in enumerate(fragment):
+        if char != '.' or not index:
+            continue
+        path = fragment[index + 1:].split('.')
+        if path[0] in API_CONFIG_FIELDS and all(path):
+            candidates.append((fragment[:index], path))
+    known = [candidate for candidate in candidates if candidate[0] in known_keys]
+    if known:
+        return known[0] if len(known) == 1 else None
+    # Without a known connector, keep ambiguous rows for manual repair.
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _same_json(left: Any, right: Any) -> bool:
@@ -399,6 +397,12 @@ class Config(Base):
                     continue
                 repaired = deepcopy(existing.value) if existing else {}
 
+                known_keys = set(repaired)
+                if config_key in API_CONFIG_KEYS:
+                    urls_key = 'openai.api_base_urls' if config_key == 'openai.api_configs' else 'ollama.base_urls'
+                    urls = await db.get(Config, urls_key)
+                    if urls and isinstance(urls.value, list):
+                        known_keys.update(url for url in urls.value if isinstance(url, str))
                 repaired_any = False
                 for row in rows:
                     fragment = None
@@ -411,7 +415,7 @@ class Config(Base):
                         continue
 
                     if config_key in API_CONFIG_KEYS:
-                        split = _split_api_config_fragment(fragment)
+                        split = _split_api_config_fragment(fragment, known_keys)
                         if not split:
                             continue
                         object_key, field_path = split

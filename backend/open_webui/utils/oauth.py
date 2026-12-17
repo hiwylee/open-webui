@@ -3,6 +3,7 @@ import base64
 import copy
 import fnmatch
 import hashlib
+import json
 import logging
 import re
 import sys
@@ -952,7 +953,9 @@ class OAuthSessionRefresher:
         async with refresh_lock, asyncio.timeout(OAUTH_REFRESH_LOCK_TIMEOUT / 2):
             # Another request may have refreshed while we waited; its refresh token is now spent
             current_session = await OAuthSessions.get_session_by_id(session.id)
-            if current_session and current_session.token != session.token:
+            if not current_session:
+                return None
+            if current_session.token != session.token:
                 return current_session.token
 
             try:
@@ -974,6 +977,47 @@ class OAuthSessionRefresher:
             except Exception as e:
                 log.error(f'Error refreshing session token: {type(e).__name__}')
                 return None
+
+
+def mcp_registration(connection):
+    """Bind credentials to the destination and registration, independent of ACL edits."""
+    info = connection.get('info') or {}
+    identity = [
+        connection.get('url'), connection.get('path'), connection.get('auth_type'), info.get('id'),
+        info.get('oauth_server_url'), (connection.get('config') or {}).get('oauth_server_url'),
+        info.get('oauth_client_info'), info.get('oauth_client_id'),
+        get_connection_oauth_resource_parameter(connection),
+    ]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+async def authorized_mcp_connection(client_id, user, connections=None):
+    from open_webui.utils.access_control import has_connection_access
+
+    if connections is None:
+        connections = await Config.get('tool_server.connections', [])
+    matches = [
+        c for c in connections or []
+        if c.get('type') == 'mcp' and f"mcp:{(c.get('info') or {}).get('id')}" == client_id
+    ]
+    if len(matches) != 1 or not ENABLE_TOOL_SERVERS or not (matches[0].get('info') or {}).get('id'):
+        raise HTTPException(404)
+    connection = matches[0]
+    if not (connection.get('config') or {}).get('enable') or connection.get('auth_type') not in (
+        'oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'
+    ):
+        raise HTTPException(404)
+    if not user or not await has_connection_access(user, connection):
+        raise HTTPException(403)
+    return connection
+
+
+async def mcp_token_endpoint(client):
+    metadata = await client.load_server_metadata()
+    endpoint = metadata.get('token_endpoint') or client.access_token_url
+    if not endpoint:
+        raise HTTPException(400, detail='Missing OAuth token endpoint')
+    return str(endpoint)
 
 
 class OAuthClientManager(OAuthSessionRefresher):
@@ -1035,13 +1079,17 @@ class OAuthClientManager(OAuthSessionRefresher):
         }
         return self.clients[client_id]
 
-    async def ensure_client_from_config(self, client_id):
+    async def ensure_client_from_config(self, client_id, *, expected=None):
         """Check persistent settings even on a cache hit, including writes by other workers."""
         if not ENABLE_TOOL_SERVERS:
             raise HTTPException(status_code=403, detail='Tool servers are disabled')
 
         connections = await Config.get('tool_server.connections', [])
         for connection in connections or []:
+            if expected is not None and connection != expected:
+                continue
+            if not (connection.get('config') or {}).get('enable'):
+                continue
             if connection.get('type', 'openapi') != 'mcp':
                 continue
             if connection.get('auth_type', 'none') not in ('oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'):
@@ -1180,9 +1228,9 @@ class OAuthClientManager(OAuthSessionRefresher):
 
         return True
 
-    async def get_client_pair(self, client_id):
+    async def get_client_pair(self, client_id, *, expected=None):
         """Read the client and its options from the same configuration snapshot."""
-        await self.ensure_client_from_config(client_id)
+        await self.ensure_client_from_config(client_id, expected=expected)
         entry = self.clients.get(client_id)
         return (entry['client'], entry['client_info']) if entry else (None, None)
 
@@ -1201,7 +1249,7 @@ class OAuthClientManager(OAuthSessionRefresher):
 
         return client._server_metadata_url if hasattr(client, '_server_metadata_url') else None
 
-    async def get_oauth_token(self, user_id: str, client_id: str, force_refresh: bool = False):
+    async def get_oauth_token(self, user_id: str, client_id: str, force_refresh: bool = False, *, connection):
         """
         Get a valid OAuth token for the user, automatically refreshing if needed.
 
@@ -1214,12 +1262,15 @@ class OAuthClientManager(OAuthSessionRefresher):
             dict: OAuth token data with access_token, or None if no valid token available
         """
         try:
-            if not await get_verified_user_by_id(user_id):
+            user = await get_verified_user_by_id(user_id)
+            current = await authorized_mcp_connection(client_id, user)
+            binding = mcp_registration(current)
+            if binding != mcp_registration(connection):
                 return None
 
             # Get the OAuth session
             session = await OAuthSessions.get_session_by_provider_and_user_id(client_id, user_id)
-            if not session:
+            if not session or session.token.get('_mcp_registration') != binding:
                 log.debug('No OAuth session found for user %s, client_id %s', user_id, client_id)
                 return None
 
@@ -1231,7 +1282,7 @@ class OAuthClientManager(OAuthSessionRefresher):
                 log.debug('Token refresh needed for user %s, client_id %s', user_id, session.provider)
                 refreshed_token = await self._refresh_token(session)
                 if refreshed_token:
-                    return refreshed_token
+                    return refreshed_token if refreshed_token.get('_mcp_registration') == binding else None
                 else:
                     log.warning(
                         f'Token refresh failed for user {user_id}, client_id {session.provider}, deleting session {session.id}'
@@ -1263,15 +1314,19 @@ class OAuthClientManager(OAuthSessionRefresher):
             return None
 
         try:
-            client, client_info = await self.get_client_pair(client_id)
+            user = await get_verified_user_by_id(session.user_id)
+            connection = await authorized_mcp_connection(client_id, user)
+            binding = mcp_registration(connection)
+            if token_data.get('_mcp_registration') != binding:
+                return None
+            client, client_info = await self.get_client_pair(client_id, expected=connection)
             if not client:
                 log.error(f'No OAuth client found for provider {client_id}')
                 return None
 
-            metadata = await client.load_server_metadata()
-            token_endpoint = metadata.get('token_endpoint') or client.access_token_url
-            if not token_endpoint:
-                log.error(f'No token endpoint found for client_id {client_id}')
+            token_endpoint = await mcp_token_endpoint(client)
+            if token_endpoint != token_data.get('_mcp_endpoint'):
+                log.warning('MCP token endpoint changed, reconnect required')
                 return None
 
             # Prepare refresh request
@@ -1308,10 +1363,13 @@ class OAuthClientManager(OAuthSessionRefresher):
                     token_endpoint,
                     data=refresh_data,
                     headers=refresh_headers,
+                    allow_redirects=False,
                     ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 ) as r:
                     if r.status == 200:
                         new_token_data = await r.json()
+                        new_token_data['_mcp_registration'] = binding
+                        new_token_data['_mcp_endpoint'] = token_endpoint
 
                         # Merge with existing token data (preserve refresh_token if not provided)
                         if 'refresh_token' not in new_token_data:
@@ -1334,7 +1392,9 @@ class OAuthClientManager(OAuthSessionRefresher):
             return None
 
     async def handle_authorize(self, request, client_id: str, user_id: str) -> RedirectResponse:
-        client, client_info = await self.get_client_pair(client_id)
+        user = await get_verified_user_by_id(user_id)
+        connection = await authorized_mcp_connection(client_id, user)
+        client, client_info = await self.get_client_pair(client_id, expected=connection)
         if client is None or client_info is None:
             raise HTTPException(404)
 
@@ -1354,6 +1414,8 @@ class OAuthClientManager(OAuthSessionRefresher):
             # Without a stored nonce authlib skips verifying the id_token, which MCP never uses (#34504)
             auth_data.pop('nonce', None)
             auth_data['user_id'] = user_id
+            auth_data['mcp_registration'] = mcp_registration(connection)
+            auth_data['mcp_endpoint'] = await mcp_token_endpoint(client)
             await client.save_authorize_data(request, redirect_uri=redirect_uri_str, **auth_data)
             return RedirectResponse(authorization_url, status_code=302)
         except RuntimeError as e:
@@ -1388,11 +1450,23 @@ class OAuthClientManager(OAuthSessionRefresher):
                     detail='OAuth callback state is invalid or expired',
                 )
 
-            if not await get_verified_user_by_id(user_id):
+            user = await get_verified_user_by_id(user_id)
+            if not user:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail='OAuth callback user is not authorized',
                 )
+
+            connection = await authorized_mcp_connection(client_id, user)
+            binding = mcp_registration(connection)
+            if state_data.get('mcp_registration') != binding:
+                raise HTTPException(400, detail='MCP registration changed, restart authorization')
+            current, client_info = await self.get_client_pair(client_id, expected=connection)
+            if current is not client:
+                raise HTTPException(400, detail='MCP client changed, restart authorization')
+            endpoint = await mcp_token_endpoint(client)
+            if state_data.get('mcp_endpoint') != endpoint:
+                raise HTTPException(400, detail='MCP endpoint changed, restart authorization')
 
             request_user = await get_optional_verified_user_from_request(request)
             if request_user and request_user.id != user_id:
@@ -1423,6 +1497,9 @@ class OAuthClientManager(OAuthSessionRefresher):
             if token:
                 try:
                     _normalize_token_expiry(token)
+
+                    token['_mcp_registration'] = binding
+                    token['_mcp_endpoint'] = endpoint
 
                     # Clean up any existing sessions for this user/client_id first
                     sessions = await OAuthSessions.get_sessions_by_user_id(user_id)
@@ -1769,6 +1846,13 @@ class OAuthManager(OAuthSessionRefresher):
         db=None,
     ):
         determined_role = await self.get_user_role(user, user_data, token_claims=token_claims)
+        # Resolve the role first so denied roles cannot grant groups. A missing
+        # managed claim must also reject login before the role update commits.
+        if (await get_oauth_runtime_config()).ENABLE_OAUTH_GROUP_MANAGEMENT:
+            await self.update_user_groups(
+                request, user, user_data, await Config.get('user.permissions'),
+                provider=provider, token_claims=token_claims, db=db,
+            )
         if user.role == determined_role:
             return user
 
@@ -2096,6 +2180,7 @@ class OAuthManager(OAuthSessionRefresher):
                 if isinstance(provider_oauth, dict) and provider_oauth.get('sub') != sub:
                     user = await Users.update_user_oauth_by_id(user.id, provider, sub, db=db) or user
 
+            new_account = user is None
             if user:
                 user = await self.update_user_role_from_oauth(
                     request=request,
@@ -2225,7 +2310,7 @@ class OAuthManager(OAuthSessionRefresher):
                         detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
                     )
 
-            if auth_config.ENABLE_OAUTH_GROUP_MANAGEMENT:
+            if new_account and auth_config.ENABLE_OAUTH_GROUP_MANAGEMENT:
                 await self.update_user_groups(
                     provider=provider,
                     request=request,
