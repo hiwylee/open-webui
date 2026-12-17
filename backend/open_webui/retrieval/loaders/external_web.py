@@ -1,9 +1,8 @@
-import requests
 import logging
 from typing import Iterator, List, Union
 
-from langchain_core.document_loaders import BaseLoader
-from langchain_core.documents import Document
+import requests
+from open_webui.retrieval.loaders.base import BaseLoader, Document
 
 log = logging.getLogger(__name__)
 
@@ -30,22 +29,25 @@ class ExternalWebLoader(BaseLoader):
                 response = requests.post(
                     self.external_url,
                     headers={
-                        "User-Agent": "Open WebUI (https://github.com/open-webui/open-webui) External Web Loader",
-                        "Authorization": f"Bearer {self.external_api_key}",
+                        # LICENSE covers this Open WebUI user-agent identifier.
+                        # Do not alter, remove, obscure, or replace it except as LICENSE permits:
+                        # https://docs.openwebui.com/license.
+                        'User-Agent': 'Open WebUI (https://github.com/open-webui/open-webui) External Web Loader',
+                        'Authorization': f'Bearer {self.external_api_key}',
                     },
                     json={
-                        "urls": urls,
+                        'urls': urls,
                     },
                 )
                 response.raise_for_status()
                 results = response.json()
                 for result in results:
                     yield Document(
-                        page_content=result.get("page_content", ""),
-                        metadata=result.get("metadata", {}),
+                        page_content=result.get('page_content', ''),
+                        metadata=result.get('metadata', {}),
                     )
             except Exception as e:
                 if self.continue_on_failure:
-                    log.error(f"Error extracting content from batch {urls}: {e}")
+                    log.error(f'Error extracting content from batch {urls}: {e}')
                 else:
                     raise e

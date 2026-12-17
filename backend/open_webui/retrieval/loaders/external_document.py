@@ -1,11 +1,11 @@
-import requests
-import logging, os
+import logging
+import os
 from typing import Iterator, List, Union
 from urllib.parse import quote
 
-from langchain_core.document_loaders import BaseLoader
-from langchain_core.documents import Document
-from open_webui.utils.headers import include_user_info_headers
+import requests
+from open_webui.retrieval.loaders.base import BaseLoader, Document
+from open_webui.utils.headers import include_user_info_headers, parse_custom_headers
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +18,9 @@ class ExternalDocumentLoader(BaseLoader):
         api_key: str,
         mime_type=None,
         user=None,
+        user_groups=None,
+        headers=None,
+        metadata=None,
         **kwargs,
     ) -> None:
         self.url = url
@@ -27,45 +30,49 @@ class ExternalDocumentLoader(BaseLoader):
         self.mime_type = mime_type
 
         self.user = user
+        self.user_groups = user_groups
+        self.headers = headers
+        self.metadata = metadata
 
     def load(self) -> List[Document]:
-        with open(self.file_path, "rb") as f:
+        with open(self.file_path, 'rb') as f:
             data = f.read()
 
         headers = {}
         if self.mime_type is not None:
-            headers["Content-Type"] = self.mime_type
+            headers['Content-Type'] = self.mime_type
 
         if self.api_key is not None:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers['Authorization'] = f'Bearer {self.api_key}'
 
         try:
-            headers["X-Filename"] = quote(os.path.basename(self.file_path))
-        except:
+            headers['X-Filename'] = quote(os.path.basename(self.file_path))
+        except Exception:
             pass
+
+        headers.update(parse_custom_headers(self.headers, self.user, self.metadata, user_groups=self.user_groups))
 
         if self.user is not None:
             headers = include_user_info_headers(headers, self.user)
 
         url = self.url
-        if url.endswith("/"):
+        if url.endswith('/'):
             url = url[:-1]
 
         try:
-            response = requests.put(f"{url}/process", data=data, headers=headers)
+            response = requests.put(f'{url}/process', data=data, headers=headers)
         except Exception as e:
-            log.error(f"Error connecting to endpoint: {e}")
-            raise Exception(f"Error connecting to endpoint: {e}")
+            log.error(f'Error connecting to endpoint: {e}')
+            raise Exception(f'Error connecting to endpoint: {e}')
 
         if response.ok:
-
             response_data = response.json()
             if response_data:
                 if isinstance(response_data, dict):
                     return [
                         Document(
-                            page_content=response_data.get("page_content"),
-                            metadata=response_data.get("metadata"),
+                            page_content=response_data.get('page_content'),
+                            metadata=response_data.get('metadata'),
                         )
                     ]
                 elif isinstance(response_data, list):
@@ -73,17 +80,15 @@ class ExternalDocumentLoader(BaseLoader):
                     for document in response_data:
                         documents.append(
                             Document(
-                                page_content=document.get("page_content"),
-                                metadata=document.get("metadata"),
+                                page_content=document.get('page_content'),
+                                metadata=document.get('metadata'),
                             )
                         )
                     return documents
                 else:
-                    raise Exception("Error loading document: Unable to parse content")
+                    raise Exception('Error loading document: Unable to parse content')
 
             else:
-                raise Exception("Error loading document: No content returned")
+                raise Exception('Error loading document: No content returned')
         else:
-            raise Exception(
-                f"Error loading document: {response.status_code} {response.text}"
-            )
+            raise Exception(f'Error loading document: {response.status_code} {response.text}')
