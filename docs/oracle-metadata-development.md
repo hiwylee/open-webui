@@ -24,7 +24,7 @@ Leave `DATABASE_MIGRATION_URL` unset in Wallet mode. A separate target would con
 
 For a direct Oracle connection, provide an Oracle `DATABASE_URL` or set `DATABASE_TYPE=oracle` with `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_HOST`, `DATABASE_PORT`, and `DATABASE_NAME`. For the separate variables, `DATABASE_NAME` is the Oracle service name. An incomplete Oracle configuration stops startup.
 
-Mount the Wallet read-only at the path seen by the container. Leave `DATABASE_USER` and `DATABASE_PASSWORD` unset when using the same credentials for both backends. For a separate metadata account set both values. Partial pairs are rejected. Both clients share the Wallet and DSN. Keep secrets outside source control and images. Never run the service as ADMIN.
+Mount the Wallet read-only at the path seen by the container. Give metadata its own owner: set `DATABASE_USER` and `DATABASE_PASSWORD` to an account other than `ORACLE_DB_USER`, so privileges, backups and the vector table stay apart. Partial pairs are rejected. `ORACLE_METADATA_SHARE_VECTOR_ACCOUNT` decides whether metadata may use the vector store account instead: `true` allows it, `false` refuses to start, and unset allows it with a startup warning. A later release will require one of the two. To split an existing shared schema, keep the metadata tables in place and move only `document_chunk` to a new vector owner, then point `ORACLE_DB_USER` at that owner. Both clients share the Wallet and DSN. Keep secrets outside source control and images. Never run the service as ADMIN.
 
 ### Schema setup and compatibility
 

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from open_webui.internal import oracle_compatibility
 from open_webui.internal.oracle_compatibility import wallet_args
 
 
@@ -27,7 +28,24 @@ def check_pairs():
         with patch.dict(os.environ, DATABASE_USER='metadata', DATABASE_PASSWORD='m'):
             args = wallet_args()
             assert (args['user'], args['password']) == ('metadata', 'm')
-    print('PASS shared, separate and rejected partial credential pairs')
+            with patch.dict(os.environ, ORACLE_METADATA_SHARE_VECTOR_ACCOUNT='false'):
+                assert wallet_args()['user'] == 'metadata'
+        for value, shared in (('true', True), ('false', False), ('yes', False)):
+            for extra in ({}, {'DATABASE_USER': 'VECTOR', 'DATABASE_PASSWORD': 'v'}):
+                with patch.dict(os.environ, ORACLE_METADATA_SHARE_VECTOR_ACCOUNT=value, **extra):
+                    try:
+                        assert wallet_args()['user'].lower() == 'vector'
+                    except ValueError as exc:
+                        assert not shared and 'ORACLE_METADATA_SHARE_VECTOR_ACCOUNT' in str(exc)
+                    else:
+                        assert shared, value
+        with (
+            patch.object(oracle_compatibility, '_shared_account_warned', False),
+            patch.object(oracle_compatibility.log, 'warning') as warning,
+        ):
+            wallet_args(), wallet_args()
+            assert warning.call_count == 1
+    print('PASS shared, separate and rejected partial credential pairs; share policy true/false/unset')
 
 
 async def check_errors():
