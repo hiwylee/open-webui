@@ -11,7 +11,7 @@ from fastapi import HTTPException
 # local imports
 from open_webui.models.notifications import emit_changes
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, JSONField, get_async_db_context, json_as_text
 from open_webui.models.access_grants import AccessGrant, AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.tool_history import ToolHistories, ToolHistory, tool_snapshot
@@ -19,7 +19,7 @@ from open_webui.models.users import UserResponse, Users
 from open_webui.utils.validate import validate_image_url
 from open_webui.utils.valves import decrypt_valves, encrypt_valves, validate_valves
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import BigInteger, Boolean, Column, String, Text, cast, delete, select, true, update
+from sqlalchemy import BigInteger, Boolean, Column, String, Text, delete, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -237,7 +237,7 @@ class ToolsTable:
         async with get_async_db_context(db) as db:
             # File ids are server-generated uuids, so the text match can only over-match.
             result = await db.execute(
-                select(Tool.id, Tool.user_id, Tool.meta).where(cast(Tool.meta, String).like(f'%{file_id}%'))
+                select(Tool.id, Tool.user_id, Tool.meta).where(json_as_text(Tool.meta).like(f'%{file_id}%'))
             )
             return {
                 tool_id: user_id

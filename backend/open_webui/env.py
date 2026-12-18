@@ -267,6 +267,7 @@ if os.path.exists(f'{DATA_DIR}/ollama.db'):
 else:
     pass
 
+_explicit_database_url = os.getenv('DATABASE_URL')
 DATABASE_URL = os.getenv('DATABASE_URL', f'sqlite:///{DATA_DIR}/webui.db')
 
 DATABASE_TYPE = os.getenv('DATABASE_TYPE')
@@ -287,7 +288,50 @@ DB_VARS = {
     'db_name': os.getenv('DATABASE_NAME'),
 }
 
-if all(DB_VARS.values()):
+_oracle_database_type = (DATABASE_TYPE or '').lower().split('+')[0] == 'oracle'
+_oracle_database_url = DATABASE_URL.startswith(('oracle://', 'oracle+oracledb://'))
+ORACLE_METADATA_WALLET = (
+    (_oracle_database_type or _oracle_database_url)
+    and os.getenv('ORACLE_DB_USE_WALLET', '').lower() == 'true'
+)
+
+if _oracle_database_type and _explicit_database_url and not _oracle_database_url:
+    raise ValueError('DATABASE_TYPE=oracle requires an Oracle DATABASE_URL')
+
+if ORACLE_METADATA_WALLET:
+    if DB_VARS['db_host'] or (
+        _explicit_database_url and _explicit_database_url not in ('oracle://', 'oracle+oracledb://')
+    ):
+        raise ValueError(
+            'ORACLE_DB_USE_WALLET=true takes the metadata connection from the ORACLE_DB_* settings. '
+            'Set DATABASE_URL to oracle+oracledb:// and unset DATABASE_HOST, or disable the wallet.'
+        )
+    DATABASE_URL = 'oracle+oracledb://'
+elif _oracle_database_type or _oracle_database_url:
+    if not _explicit_database_url:
+        from sqlalchemy.engine import URL
+
+        oracle_settings = {
+            'DATABASE_USER': DATABASE_USER,
+            'DATABASE_PASSWORD': DATABASE_PASSWORD,
+            'DATABASE_HOST': DB_VARS['db_host'],
+            'DATABASE_PORT': DB_VARS['db_port'],
+            'DATABASE_NAME': DB_VARS['db_name'],
+        }
+        missing = [key for key, value in oracle_settings.items() if not value]
+        if missing:
+            raise ValueError(f'Missing Oracle metadata settings: {", ".join(missing)}')
+        DATABASE_URL = URL.create(
+            'oracle+oracledb',
+            username=DATABASE_USER,
+            password=DATABASE_PASSWORD,
+            host=DB_VARS['db_host'],
+            port=int(DB_VARS['db_port']),
+            query={'service_name': DB_VARS['db_name']},
+        ).render_as_string(hide_password=False)
+    elif DATABASE_URL in ('oracle://', 'oracle+oracledb://'):
+        raise ValueError('An empty Oracle DATABASE_URL requires ORACLE_DB_USE_WALLET=true')
+elif all(DB_VARS.values()):
     DATABASE_URL = (
         f'{DB_VARS["db_type"]}://{DB_VARS["db_cred"]}@{DB_VARS["db_host"]}:{DB_VARS["db_port"]}/{DB_VARS["db_name"]}'
     )
@@ -295,13 +339,7 @@ elif DATABASE_TYPE == 'sqlite+sqlcipher' and not os.getenv('DATABASE_URL'):
     # Handle SQLCipher with local file when DATABASE_URL wasn't explicitly set
     DATABASE_URL = f'sqlite+sqlcipher:///{DATA_DIR}/webui.db'
 
-ORACLE_METADATA_WALLET = (
-    (DATABASE_TYPE or '').lower().split('+')[0] == 'oracle'
-    or DATABASE_URL.startswith(('oracle://', 'oracle+oracledb://'))
-) and os.getenv('ORACLE_DB_USE_WALLET', '').lower() == 'true'
-if ORACLE_METADATA_WALLET:
-    DATABASE_URL = 'oracle+oracledb://'
-elif DATABASE_URL.startswith('oracle://'):
+if DATABASE_URL.startswith('oracle://'):
     DATABASE_URL = DATABASE_URL.replace('oracle://', 'oracle+oracledb://', 1)
 
 # Replace the postgres:// with postgresql://

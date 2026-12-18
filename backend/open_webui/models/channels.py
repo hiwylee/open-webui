@@ -482,6 +482,15 @@ class ChannelTable:
 
             return await self._to_channel_model(channel, db=db) if channel else None
 
+    async def _lock_membership(self, channel_id: str, db: AsyncSession) -> None:
+        """No constraint stops concurrent requests from adding one person twice."""
+        channel = Channel.id == channel_id
+        if db.get_bind().dialect.name == 'sqlite':
+            # Acquire the writer lock before reading membership again. The caller may already own a transaction.
+            await db.execute(update(Channel).where(channel).values(updated_at=Channel.updated_at))
+        else:
+            await db.execute(select(Channel.id).where(channel).with_for_update())
+
     async def add_members_to_channel(
         self,
         channel_id: str,
@@ -494,6 +503,7 @@ class ChannelTable:
             # 1. Collect all user_ids including groups
             requested_users = await self._collect_unique_user_ids(user_ids=user_ids, group_ids=group_ids, db=db)
 
+            await self._lock_membership(channel_id, db)
             result = await db.execute(select(ChannelMember.user_id).filter(ChannelMember.channel_id == channel_id))
             existing_users = {row[0] for row in result.all()}
 
@@ -547,13 +557,14 @@ class ChannelTable:
     ) -> Optional[ChannelMemberModel]:
         async with get_async_db_context(db) as db:
             # Check if the membership already exists
-            result = await db.execute(
-                select(ChannelMember).filter(
-                    ChannelMember.channel_id == channel_id,
-                    ChannelMember.user_id == user_id,
-                )
+            membership = select(ChannelMember).filter(
+                ChannelMember.channel_id == channel_id,
+                ChannelMember.user_id == user_id,
             )
-            existing_membership = result.scalars().first()
+            existing_membership = (await db.execute(membership)).scalars().first()
+            if not existing_membership:
+                await self._lock_membership(channel_id, db)
+                existing_membership = (await db.execute(membership)).scalars().first()
             if existing_membership:
                 return ChannelMemberModel.model_validate(existing_membership)
 
@@ -684,6 +695,9 @@ class ChannelTable:
                 channel = await db.scalar(select(Channel).filter_by(id=channel_id))
                 if channel.type in ['group', 'dm']:
                     return False
+                await self._lock_membership(channel_id, db)
+                membership = await db.scalar(select(ChannelMember).filter_by(channel_id=channel_id, user_id=user_id))
+            if membership is None:
                 # Accessible legacy channels may not have a membership yet. Muting is not reading.
                 membership = ChannelMember(
                     id=str(uuid.uuid4()),

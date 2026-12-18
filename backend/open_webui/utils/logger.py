@@ -27,12 +27,16 @@ if TYPE_CHECKING:
     from loguru import Message, Record
 
 
-_WEBHOOK_URL = re.compile(r'(/channels/webhooks/[^/\s?]+/)[^\s"]+')
+_CREDENTIAL_PATHS = r'/(?:channels/+webhooks|automations/+hooks)/+[^/%(id)s]+/+|/calendars?/+[^/%(id)s]+/+publish/+'
+# In running text a URL ends at whitespace. A bare URL may contain decoded spaces.
+_CREDENTIAL_IN_TEXT = re.compile('(' + _CREDENTIAL_PATHS % {'id': r'\s?"'} + r')[^\s"]+')
+_CREDENTIAL_URL = re.compile('(' + _CREDENTIAL_PATHS % {'id': '?'} + r').+', re.DOTALL)
 
 
 def redact_webhook_url(value: str) -> str:
-    """Hide the credential and any query string without changing the routed URL."""
-    return _WEBHOOK_URL.sub(r'\1[REDACTED]', value)
+    """Hide URL credentials and any query string without changing the routed URL."""
+    pattern = _CREDENTIAL_URL if value.startswith(('/', 'http://', 'https://')) else _CREDENTIAL_IN_TEXT
+    return pattern.sub(r'\1[REDACTED]', value)
 
 
 def stdout_format(record: 'Record') -> str:

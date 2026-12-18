@@ -28,7 +28,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import text
+from sqlalchemy import literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -3206,7 +3206,7 @@ def _sync_db_ping() -> None:
     connection regardless of success or failure.
     """
     with engine.connect() as conn:
-        conn.execute(text('SELECT 1'))
+        conn.execute(select(literal(1)))
 
 
 async def async_db_ping() -> None:

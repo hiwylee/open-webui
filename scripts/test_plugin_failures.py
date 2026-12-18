@@ -144,6 +144,17 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(MARKER, audit.audit_logger.write.call_args.args[0].request_uri)
         self.assertEqual(request.url.path, path)
 
+    async def test_credential_paths(self):
+        from open_webui.utils.logger import redact_webhook_url
+
+        for path in ('/api/v1/channels//webhooks/id/', '/api/v1/channels/webhooks/i d/', '/api/v1/automations/hooks/id/',
+                     '/api/v1/calendars/id/publish/', 'http://host/api/v1/channels/webhooks/id/ '):
+            for tail in ('', '.ics', '?a=' + MARKER, '/' + MARKER, ' ' + MARKER, '\n' + MARKER):
+                self.assertNotIn(MARKER, redact_webhook_url(path + MARKER + tail), path)
+        line = f'local - "POST /api/v1/automations/hooks/id/{MARKER} HTTP/1.1" 200'
+        self.assertEqual(redact_webhook_url(line), 'local - "POST /api/v1/automations/hooks/id/[REDACTED] HTTP/1.1" 200')
+        self.assertEqual(redact_webhook_url('/api/v1/calendars/id'), '/api/v1/calendars/id')
+
     async def test_webhook_spans(self):
         from fastapi import FastAPI
         from httpx import ASGITransport, AsyncClient
@@ -228,12 +239,14 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         conn = {'type': 'mcp', 'config': {'enable': True}, 'url': 'https://one.invalid',
                 'auth_type': 'oauth_2.1', 'info': {'id': 'x', 'oauth_client_info': 'blob'}}
         client = AsyncMock()
+        client.access_token_url = 'https://issuer.invalid/registered-token'
         client.create_authorization_url.return_value = {'state': 'state', 'url': 'https://issuer.invalid/start'}
         client.load_server_metadata.return_value = {'token_endpoint': 'https://issuer.invalid/token'}
         client.authorize_access_token.return_value = {'access_token': MARKER, 'expires_in': 3600}
         request = Mock(query_params={'state': 'state'}, session={}, base_url='http://test')
         sessions = AsyncMock()
-        sessions.get_sessions_by_user_id.return_value = []
+        sessions.get_session_ids.return_value = {'previous'}
+        sessions.replace_session.return_value = 'new'
         with patch.multiple(oauth, ENABLE_TOOL_SERVERS=True, OAuthSessions=sessions,
                             Config=SimpleNamespace(get=AsyncMock(return_value=[conn])),
                             get_verified_user_by_id=AsyncMock(return_value=user),
@@ -249,10 +262,30 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
             await manager.handle_callback(request, 'mcp:x', Response())
             client.authorize_access_token.assert_not_called()
             conn['url'] = 'https://one.invalid'
+
+            async def changed_during_exchange(*args, **kwargs):
+                conn['url'] = 'https://two.invalid'
+                return {'access_token': MARKER}
+
+            client.authorize_access_token.side_effect = changed_during_exchange
+            changed = await manager.handle_callback(request, 'mcp:x', Response())
+            self.assertIn('error=', changed.headers['location'])
+            sessions.replace_session.assert_not_awaited()
+
+            conn['url'] = 'https://one.invalid'
+            client.authorize_access_token.side_effect = None
             await manager.handle_callback(request, 'mcp:x', Response())
-            saved = sessions.create_session.call_args.kwargs['token']
+            self.assertIs(client.authorize_access_token.call_args.kwargs['follow_redirects'], False)
+            saved = sessions.replace_session.call_args.kwargs['token']
+            self.assertEqual(sessions.replace_session.call_args.kwargs['expected_ids'], {'previous'})
+            sessions.replace_session.return_value = None
+            stale = await manager.handle_callback(request, 'mcp:x', Response())
+            self.assertIn('error=', stale.headers['location'])
+            sessions.replace_session.side_effect = RuntimeError('database')
+            failed = await manager.handle_callback(request, 'mcp:x', Response())
+            self.assertIn('error=', failed.headers['location'])
             self.assertEqual(saved['_mcp_registration'], oauth.mcp_registration(conn))
-            self.assertEqual(saved['_mcp_endpoint'], 'https://issuer.invalid/token')
+            self.assertEqual(saved['_mcp_endpoint'], 'https://issuer.invalid/registered-token')
 
     async def test_denied_login_does_not_change_role(self):
         from open_webui.routers import auths
@@ -274,7 +307,7 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         users = AsyncMock()
         users.get_user_by_oauth_sub.return_value = user
         groups = AsyncMock()
-        groups.sync_oauth_memberships.return_value = None
+        groups.sync_oauth_memberships.return_value = (set(), set(), False)
         with patch.multiple(oauth, Users=users, Groups=groups, Config=settings, OAUTH_PROVIDERS=providers,
                             get_oauth_runtime_config=AsyncMock(return_value=config)), patch.multiple(
             auths, Users=users, Config=settings, ENABLE_OAUTH_TOKEN_EXCHANGE=True, OAUTH_PROVIDERS=providers,
@@ -288,6 +321,124 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(groups.sync_oauth_memberships.await_count, 2)
             users.update_user_role_by_id.assert_not_called()
             self.assertEqual(user.role, 'user')
+
+    async def test_merge_policy(self):
+        user = SimpleNamespace(id='u', email='u@example.invalid')
+        link = AsyncMock(return_value=user)
+        verified = {'email': 'U@example.invalid', 'email_verified': True}
+        with patch.object(oauth, 'Users', SimpleNamespace(link_oauth_sub=link)):
+            self.assertIs(await oauth.merge_account_by_email(user, 'idp', 'sub', verified), user)
+            link.reset_mock()
+            for data in (
+                {}, {'email': user.email}, {'email_verified': True}, dict(verified, email='other@example.invalid'),
+                *(dict(verified, email_verified=value) for value in (False, None, 'false', 'true', 1)),
+            ):
+                with self.assertRaises(HTTPException):
+                    await oauth.merge_account_by_email(user, 'idp', 'sub', data)
+            link.assert_not_awaited()
+            link.return_value = None
+            with self.assertRaises(HTTPException) as denied:
+                await oauth.merge_account_by_email(user, 'idp', 'sub', verified)
+            self.assertEqual(denied.exception.status_code, 403)
+
+    async def test_userinfo_email_verification_follows_its_source(self):
+        manager = object.__new__(oauth.OAuthManager)
+        client = AsyncMock()
+        manager.get_client = Mock(return_value=client)
+        config = SimpleNamespace(OAUTH_EMAIL_CLAIM='email', OAUTH_USERNAME_CLAIM='name')
+        client.authorize_access_token.return_value = {
+            'userinfo': {'sub': 's', 'email': 'verified@example.invalid', 'email_verified': True}
+        }
+        for email, verified in (('verified@example.invalid', True), ('different@example.invalid', None)):
+            client.userinfo.return_value = {'sub': 's', 'name': 'User', 'email': email}
+            _, info = await manager._get_oidc_user_data(Mock(), 'idp', config)
+            self.assertIs(info.get('email_verified'), verified)
+        client.userinfo.return_value = {'sub': 'other', 'name': 'User'}
+        with self.assertRaises(HTTPException):
+            await manager._get_oidc_user_data(Mock(), 'idp', config)
+
+    async def test_demotion_survives_denied_login(self):
+        manager = object.__new__(oauth.OAuthManager)
+        manager.update_user_groups = AsyncMock(side_effect=HTTPException(403))
+        users = AsyncMock()
+        users.update_user_role_by_id.return_value = None
+        config = SimpleNamespace(ENABLE_OAUTH_GROUP_MANAGEMENT=True)
+        with patch.multiple(oauth, Users=users, Config=SimpleNamespace(get=AsyncMock()), publish_event=AsyncMock(),
+                            get_oauth_runtime_config=AsyncMock(return_value=config)):
+            for before, after, commits in (('admin', 'user', True), ('user', 'pending', True), ('user', 'admin', False)):
+                users.update_user_role_by_id.reset_mock()
+                manager.get_user_role = AsyncMock(return_value=after)
+                with self.assertRaises(HTTPException):
+                    await manager.update_user_role_from_oauth(
+                        request=Mock(), user=SimpleNamespace(id='u', role=before), user_data={}, provider='idp')
+                self.assertEqual(users.update_user_role_by_id.await_count, int(commits))
+
+    async def test_mcp_registration_is_stable(self):
+        def connection(**client):
+            info = {'id': 'x', 'oauth_client_info': oauth.encrypt_data({'client_id': 'a', 'client_secret': 's', **client})}
+            return {'url': 'https://one.invalid', 'auth_type': 'oauth_2.1_static', 'info': info}
+
+        self.assertEqual(oauth.mcp_registration(connection()), oauth.mcp_registration(connection()))
+        for change in ({'client_id': 'b'}, {'issuer': 'https://two.invalid'}):
+            self.assertNotEqual(oauth.mcp_registration(connection()), oauth.mcp_registration(connection(**change)))
+        original = connection(scope='write read')
+        same_scope = dict(original, config={'oauth_scope': 'read, write'})
+        reduced_scope = dict(original, config={'oauth_scope': 'read'})
+        self.assertEqual(oauth.mcp_registration(original), oauth.mcp_registration(same_scope))
+        self.assertNotEqual(oauth.mcp_registration(original), oauth.mcp_registration(reduced_scope))
+
+    async def test_disabled_duplicate_connection(self):
+        live = {'type': 'mcp', 'config': {'enable': True}, 'auth_type': 'oauth_2.1', 'info': {'id': 'x'}}
+        copy = dict(live, config={'enable': False})
+        admin = SimpleNamespace(id='u', role='admin')
+        with patch.object(oauth, 'ENABLE_TOOL_SERVERS', True):
+            self.assertIs(await oauth.authorized_mcp_connection('mcp:x', admin, [copy, live]), live)
+            for connections in ([live, dict(live)], [copy]):
+                with self.assertRaises(HTTPException):
+                    await oauth.authorized_mcp_connection('mcp:x', admin, connections)
+
+    async def test_failed_session_read_keeps_session(self):
+        manager = oauth.OAuthClientManager(SimpleNamespace(state=SimpleNamespace(redis=None)))
+        sessions = AsyncMock()
+        sessions.get_session_by_id.side_effect = RuntimeError('database')
+        with patch.object(oauth, 'OAuthSessions', sessions), self.assertRaises(RuntimeError):
+            await manager._refresh_token(SimpleNamespace(id='s', token={}))
+        self.assertTrue(sessions.get_session_by_id.call_args.kwargs['raise_errors'])
+
+    async def test_picture_token_stays_with_provider(self):
+        manager = object.__new__(oauth.OAuthManager)
+        metadata = {'userinfo_endpoint': 'https://idp.invalid/me', 'issuer': 'https://idp.invalid'}
+        manager.get_client = Mock(return_value=SimpleNamespace(server_metadata=metadata))
+        with patch.object(oauth, 'OAUTH_PROVIDERS', {'idp': {'picture_url': 'https://graph.invalid/photo'}}):
+            for url, sent in (('https://idp.invalid/a.png', True), ('https://graph.invalid/photo', True),
+                              ('https://evil.invalid/a.png', False), ('http://idp.invalid/a.png', False),
+                              ('https://idp.invalid@evil.invalid/a.png', False), ('https://[bad', False), ('', False)):
+                self.assertEqual(manager._picture_token('idp', url, MARKER), MARKER if sent else None, url)
+
+    async def test_picture_download_limit(self):
+        async def chunks(_):
+            for chunk in (b'12', b'34', b'56'):
+                yield chunk
+
+        manager = object.__new__(oauth.OAuthManager)
+        session = AsyncMock()
+        http_request = AsyncMock()
+        session.__aenter__.return_value.get = Mock(return_value=http_request)
+        result = SimpleNamespace(
+            ok=True, headers=Mock(), content_length=None, content=SimpleNamespace(iter_chunked=chunks),
+        )
+        result.headers.get.return_value = 'image/png'
+        http_request.__aenter__.return_value = result
+        with patch.multiple(
+            oauth, get_ssrf_safe_session=Mock(return_value=session), validate_url=Mock(),
+            assert_identity_encoding=Mock(), OAUTH_PROFILE_IMAGE_MAX_BYTES=4, PROFILE_IMAGE_MAX_DATA_URI_SIZE=None,
+            validate_image_url=Mock(),
+        ):
+            self.assertIsNone(await manager._process_picture_url('https://example.invalid/picture'))
+            oauth.validate_image_url.assert_not_called()
+            with patch.object(oauth, 'OAUTH_PROFILE_IMAGE_MAX_BYTES', 6):
+                await manager._process_picture_url('https://example.invalid/picture')
+            oauth.validate_image_url.assert_called_once_with('data:image/png;base64,MTIzNDU2')
 
     async def test_worker_cache(self):
         manager = oauth.OAuthClientManager(Mock())
@@ -338,20 +489,30 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         ) as refresh:
             for token in (None, {}):
                 await sync({}, token)
-                await sync({'groups': ['managed', 'manual']}, token)
-                for claims in ({}, {'groups': 42}, {'groups': [None]}, {'groups': ''}):
+                await sync({'groups': ' managed;manual;'}, token)
+                for claims in ({}, {'groups': 42}, {'groups': [None]}, {'groups': ''}, {'groups': [' ']}):
                     with self.assertRaises(HTTPException) as denied:
                         await sync(claims, token)
                     self.assertEqual(denied.exception.status_code, 403)
                 await sync({'groups': []}, token)
+                with patch('open_webui.models.groups.hierarchy_transaction', side_effect=AssertionError):
+                    await sync({'groups': []}, token)
                 async with get_async_db() as session:
                     ids = set(await session.scalars(select(GroupMember.group_id)))
-                    self.assertEqual(ids, {'manual', 'local', 'other'})
-            self.assertEqual(refresh.await_count, 4)
+                    self.assertEqual(ids, {'manual', 'other'})
+            self.assertEqual(refresh.await_count, 5)
             await sync({'groups': ['managed']})
+            async with get_async_db() as session:
+                session.add(GroupMember(id='local', group_id='local', user_id='u', oauth_provider='idp'))
+                await session.commit()
+            with self.assertRaises(HTTPException) as denied:
+                await sync({})
+            self.assertEqual(denied.exception.status_code, 403)
+            async with get_async_db() as session:
+                self.assertIsNone(await session.get(GroupMember, 'local'))
             await oauth.Groups.sync_oauth_memberships('u', 'second', ['managed'], lambda _: False)
             await sync({'groups': []})
-            self.assertEqual(refresh.await_count, 5)
+            self.assertEqual(refresh.await_count, 7)
             await oauth.Groups.add_users_to_group('managed', ['u'])
             await oauth.Groups.sync_oauth_memberships('u', 'second', [], lambda _: False)
             async with get_async_db() as session:

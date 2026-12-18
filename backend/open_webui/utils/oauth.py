@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Literal, Optional
 
 import aiohttp
+import httpx
 import jwt
 from authlib.integrations.starlette_client import OAuth, StarletteOAuth2App
 from authlib.oidc.core import UserInfo
@@ -82,6 +83,7 @@ from open_webui.env import (
     ENABLE_TOOL_SERVERS,
     OAUTH_CLIENT_INFO_ENCRYPTION_KEY,
     OAUTH_MAX_SESSIONS_PER_USER,
+    PROFILE_IMAGE_MAX_DATA_URI_SIZE,
     REDIS_KEY_PREFIX,
     WEBUI_AUTH_COOKIE_SAME_SITE,
     WEBUI_AUTH_COOKIE_SECURE,
@@ -270,6 +272,7 @@ NON_EXPIRING_TOKEN_EXPIRES_AT = 253402300799  # 9999-12-31 23:59:59 UTC
 
 # Some OAuth servers send single headers larger than aiohttp's default limit (#34078)
 OAUTH_MAX_FIELD_SIZE = 64 * 1024
+OAUTH_PROFILE_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 
 
 def _normalize_token_expiry(token: dict) -> dict:
@@ -347,6 +350,19 @@ def _build_oauth_callback_error_message(e: Exception) -> str:
     if isinstance(e, aiohttp.ClientResponseError):
         return f'OAuth callback failed: upstream HTTP {e.status}'
     return 'OAuth callback failed. Please retry or contact your administrator.'
+
+
+async def merge_account_by_email(user, provider: str, sub: str, user_data: dict):
+    """Link this subject to the account. An email match alone must not replace an existing identity."""
+    email = user_data.get('email')
+    if user_data.get('email_verified') is not True or not isinstance(email, str) or email.lower() != user.email.lower():
+        log.warning('OAuth account merge denied for provider %s: unverified email', provider)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    merged = await Users.link_oauth_sub(user.id, provider, sub, email=user.email)
+    if merged is None:
+        log.warning('OAuth account merge denied for provider %s: user %s changed or has another subject', provider, user.id)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    return merged
 
 
 def is_in_blocked_groups(group_name: str, groups: list) -> bool:
@@ -952,7 +968,7 @@ class OAuthSessionRefresher:
         # Cancel a stalled refresh before another worker can acquire the expired lease
         async with refresh_lock, asyncio.timeout(OAUTH_REFRESH_LOCK_TIMEOUT / 2):
             # Another request may have refreshed while we waited; its refresh token is now spent
-            current_session = await OAuthSessions.get_session_by_id(session.id)
+            current_session = await OAuthSessions.get_session_by_id(session.id, raise_errors=True)
             if not current_session:
                 return None
             if current_session.token != session.token:
@@ -971,7 +987,7 @@ class OAuthSessionRefresher:
                     log.error(f'Failed to refresh token for session {session.id}')
                     return None
 
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except (aiohttp.ClientError, httpx.TransportError, asyncio.TimeoutError):
                 # Transient provider failure: the grant is still valid, keep the session
                 raise
             except Exception as e:
@@ -982,11 +998,28 @@ class OAuthSessionRefresher:
 def mcp_registration(connection):
     """Bind credentials to the destination and registration, independent of ACL edits."""
     info = connection.get('info') or {}
+    client = info.get('oauth_client_info')
+    scope = apply_connection_oauth_options(connection, {}).get('scope')
+    if client:
+        try:
+            # Encryption is randomized, so saving the same client again changes the stored text.
+            stored = apply_connection_oauth_options(connection, resolve_oauth_client_info(connection))
+            scope = stored.get('scope')
+            client = [
+                stored.get('client_id'),
+                stored.get('issuer'),
+                stored.get('resource'),
+                stored.get('token_endpoint_auth_method'),
+                (stored.get('server_metadata') or {}).get('token_endpoint'),
+            ]
+        except Exception:
+            log.debug('Binding to the stored OAuth client as is')
     identity = [
         connection.get('url'), connection.get('path'), connection.get('auth_type'), info.get('id'),
         info.get('oauth_server_url'), (connection.get('config') or {}).get('oauth_server_url'),
-        info.get('oauth_client_info'), info.get('oauth_client_id'),
+        client, info.get('oauth_client_id'),
         get_connection_oauth_resource_parameter(connection),
+        sorted(set((scope or '').split())),
     ]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
@@ -1000,6 +1033,8 @@ async def authorized_mcp_connection(client_id, user, connections=None):
         c for c in connections or []
         if c.get('type') == 'mcp' and f"mcp:{(c.get('info') or {}).get('id')}" == client_id
     ]
+    # A disabled copy must not block the active connection that shares its ID.
+    matches = [c for c in matches if (c.get('config') or {}).get('enable')] or matches[:1]
     if len(matches) != 1 or not ENABLE_TOOL_SERVERS or not (matches[0].get('info') or {}).get('id'):
         raise HTTPException(404)
     connection = matches[0]
@@ -1014,7 +1049,8 @@ async def authorized_mcp_connection(client_id, user, connections=None):
 
 async def mcp_token_endpoint(client):
     metadata = await client.load_server_metadata()
-    endpoint = metadata.get('token_endpoint') or client.access_token_url
+    # Match Authlib's fetch_access_token so we verify the URL that will receive the code.
+    endpoint = client.access_token_url or metadata.get('token_endpoint')
     if not endpoint:
         raise HTTPException(400, detail='Missing OAuth token endpoint')
     return str(endpoint)
@@ -1032,7 +1068,7 @@ class OAuthClientManager(OAuthSessionRefresher):
             'client_id': oauth_client_info.client_id,
             'client_secret': oauth_client_info.client_secret,
             'client_kwargs': {
-                'follow_redirects': True,
+                'follow_redirects': False,
                 **({'timeout': int(OAUTH_CLIENT_TIMEOUT)} if OAUTH_CLIENT_TIMEOUT else {}),
                 **({'scope': oauth_client_info.scope} if oauth_client_info.scope else {}),
                 **(
@@ -1291,6 +1327,9 @@ class OAuthClientManager(OAuthSessionRefresher):
                     return None
             return session.token
 
+        except HTTPException as e:
+            log.debug('No usable connection for user %s, client_id %s (HTTP %s)', user_id, client_id, e.status_code)
+            return None
         except Exception as e:
             log.error(f'Error getting OAuth token for user {user_id}: {type(e).__name__}')
             return None
@@ -1385,7 +1424,7 @@ class OAuthClientManager(OAuthSessionRefresher):
                             r.raise_for_status()
                         return None
 
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, httpx.TransportError, asyncio.TimeoutError):
             raise
         except Exception as e:
             log.error(f'Exception during token refresh for client_id {client_id}: {type(e).__name__}')
@@ -1483,9 +1522,11 @@ class OAuthClientManager(OAuthSessionRefresher):
             # The Authlib client already has these configured during add_client().
             # Passing them again causes Authlib to concatenate them (e.g., "ID1,ID1"),
             # which results in 401 errors from the token endpoint. (Fix for #19823)
-            token_kwargs = {}
+            # Authlib merges discovered metadata into the client options. Enforce this on the request as well.
+            token_kwargs = {'follow_redirects': False}
             if should_send_oauth_resource(client_info):
                 token_kwargs['resource'] = client_info.resource
+            expected_ids = await OAuthSessions.get_session_ids(user_id, client_id)
             token = await client.authorize_access_token(request, **token_kwargs)
 
             # Validate that we received a proper token response
@@ -1495,30 +1536,24 @@ class OAuthClientManager(OAuthSessionRefresher):
                 token = None
 
             if token:
+                user = await get_verified_user_by_id(user_id)
+                latest = await authorized_mcp_connection(client_id, user)
+                if mcp_registration(latest) != binding:
+                    raise HTTPException(400, detail='MCP registration changed, restart authorization')
                 try:
                     _normalize_token_expiry(token)
 
                     token['_mcp_registration'] = binding
                     token['_mcp_endpoint'] = endpoint
 
-                    # Clean up any existing sessions for this user/client_id first
-                    sessions = await OAuthSessions.get_sessions_by_user_id(user_id)
-                    for session in sessions:
-                        if session.provider == client_id:
-                            log.warning(
-                                'Reconnect for user %s, client_id %s, deleting session %s',
-                                user_id,
-                                client_id,
-                                session.id,
-                            )
-                            await OAuthSessions.delete_session_by_id(session.id)
-
-                    session = await OAuthSessions.create_session(
-                        user_id=user_id,
-                        provider=client_id,
-                        token=token,
+                    # One transaction: a failure keeps the working session, and concurrent callbacks leave one.
+                    saved = await OAuthSessions.replace_session(
+                        user_id=user_id, provider=client_id, token=token, expected_ids=expected_ids
                     )
-                    log.info('Stored OAuth session server-side for user %s, client_id %s', user_id, client_id)
+                    if saved:
+                        log.info('Stored OAuth session server-side for user %s, client_id %s', user_id, client_id)
+                    else:
+                        error_message = 'MCP session changed during authorization. Retry if a reconnect is needed.'
                 except Exception as e:
                     error_message = 'Failed to store OAuth session server-side'
                     log.error(f'Failed to store OAuth session server-side: {type(e).__name__}')
@@ -1746,7 +1781,7 @@ class OAuthManager(OAuthSessionRefresher):
                             r.raise_for_status()
                         return None
 
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, httpx.TransportError, asyncio.TimeoutError):
             raise
         except Exception as e:
             log.error(f'Exception during token refresh for provider {provider}: {type(e).__name__}')
@@ -1846,8 +1881,12 @@ class OAuthManager(OAuthSessionRefresher):
         db=None,
     ):
         determined_role = await self.get_user_role(user, user_data, token_claims=token_claims)
-        # Resolve the role first so denied roles cannot grant groups. A missing
-        # managed claim must also reject login before the role update commits.
+        # Resolve the role first so denied roles cannot grant groups. Commit a
+        # demotion before anything can reject the login. A promotion waits until
+        # the managed groups claim has been verified.
+        ranks = {'pending': 0, 'user': 1, 'admin': 2}
+        if ranks.get(determined_role, 0) < ranks.get(user.role, 0):
+            user = await self._apply_oauth_role(request, user, determined_role, provider, db=db)
         if (await get_oauth_runtime_config()).ENABLE_OAUTH_GROUP_MANAGEMENT:
             await self.update_user_groups(
                 request, user, user_data, await Config.get('user.permissions'),
@@ -1855,7 +1894,9 @@ class OAuthManager(OAuthSessionRefresher):
             )
         if user.role == determined_role:
             return user
+        return await self._apply_oauth_role(request, user, determined_role, provider, db=db)
 
+    async def _apply_oauth_role(self, request, user, determined_role, provider, db=None):
         updated_user = await Users.update_user_role_by_id(user.id, determined_role, db=db)
         user = updated_user or user
         user.role = determined_role
@@ -1888,7 +1929,12 @@ class OAuthManager(OAuthSessionRefresher):
         # Only an explicit empty array revokes all managed memberships.
         if isinstance(claim_data, str):
             claim_data = claim_data.split(OAUTH_GROUPS_SEPARATOR) if OAUTH_GROUPS_SEPARATOR else [claim_data]
-        if not isinstance(claim_data, list) or not all(isinstance(g, str) and g.strip() for g in claim_data):
+        if isinstance(claim_data, list) and all(isinstance(g, str) for g in claim_data):
+            # Group names are stored stripped. Ignore blanks such as a trailing separator,
+            # but a claim of nothing except blanks is not an explicit empty list.
+            names = [g.strip() for g in claim_data if g.strip()]
+            claim_data = names if names or not claim_data else None
+        else:
             claim_data = None
         user_oauth_groups = claim_data
 
@@ -1932,18 +1978,38 @@ class OAuthManager(OAuthSessionRefresher):
                     except Exception as e:
                         log.error(f"Error creating group '{group_name}' via OAuth: {type(e).__name__}")
 
-        changes = await Groups.sync_oauth_memberships(
+        removed, added, verified = await Groups.sync_oauth_memberships(
             user.id, provider, user_oauth_groups, lambda name: is_in_blocked_groups(name, blocked_groups)
         )
-        if changes is None:
-            log.warning('OAuth login denied because managed memberships could not be verified')
-            raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
-        removed, added = changes
         for event, ids in ((EVENTS.GROUP_MEMBER_REMOVED, removed), (EVENTS.GROUP_MEMBER_ADDED, added)):
             for gid in ids:
                 await publish_event(
                     request, event, actor=user, subject_id=gid, source='oauth', data={'user_ids': [user.id]}
                 )
+        if not verified:
+            log.warning('OAuth login denied because managed memberships could not be verified')
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+
+    def _picture_token(self, provider: str, picture_url: str, access_token: str | None) -> str | None:
+        """The access token, if the picture is served by the provider itself. Users can choose other hosts."""
+
+        def origin(url):
+            try:
+                parts = urllib.parse.urlsplit(str(url or ''))
+            except ValueError:
+                return None
+            return (parts.scheme, parts.netloc.lower()) if parts.netloc else None
+
+        metadata = getattr(self.get_client(provider), 'server_metadata', None) or {}
+        trusted = {
+            origin(url)
+            for url in (
+                OAUTH_PROVIDERS[provider].get('picture_url'),
+                metadata.get('userinfo_endpoint'),
+                metadata.get('issuer'),
+            )
+        } - {None}
+        return access_token if origin(picture_url) in trusted else None
 
     async def _process_picture_url(self, picture_url: str, access_token: str = None) -> str | None:
         """Process a picture URL and return a base64 encoded data URL.
@@ -1976,10 +2042,20 @@ class OAuthManager(OAuthSessionRefresher):
                     if resp.ok:
                         assert_identity_encoding(resp.headers.getall('Content-Encoding', ()))
                         upstream_mime = (resp.headers.get('Content-Type', '') or '').split(';', 1)[0].strip().lower()
-                        picture = await resp.read()
+                        prefix = f'data:{upstream_mime};base64,'
+                        limit = OAUTH_PROFILE_IMAGE_MAX_BYTES
+                        if PROFILE_IMAGE_MAX_DATA_URI_SIZE:
+                            limit = min(limit, ((PROFILE_IMAGE_MAX_DATA_URI_SIZE - len(prefix)) // 4) * 3)
+                        if limit <= 0 or (resp.content_length is not None and resp.content_length > limit):
+                            return None
+                        picture = bytearray()
+                        async for chunk in resp.content.iter_chunked(64 * 1024):
+                            if len(picture) + len(chunk) > limit:
+                                return None
+                            picture.extend(chunk)
                         base64_encoded_picture = base64.b64encode(picture).decode('utf-8')
                         try:
-                            return validate_image_url(f'data:{upstream_mime};base64,{base64_encoded_picture}')
+                            return validate_image_url(prefix + base64_encoded_picture)
                         except ValueError:
                             log.warning(
                                 f'Rejected OAuth profile picture from {picture_url}: '
@@ -2069,6 +2145,14 @@ class OAuthManager(OAuthSessionRefresher):
             # Merge back ID token claims that the userinfo endpoint doesn't
             # return.  Only backfill missing keys so userinfo always wins.
             if user_data and id_token_claims:
+                if 'sub' in id_token_claims and user_data.get('sub') != id_token_claims['sub']:
+                    log.warning('OAuth userinfo subject differs from the verified ID token')
+                    raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
+                # Verification belongs to the email returned by the same source.
+                if 'email' not in user_data:
+                    user_data.pop('email_verified', None)
+                elif user_data['email'] != id_token_claims.get('email'):
+                    id_token_claims.pop('email_verified', None)
                 for key, value in id_token_claims.items():
                     if key not in user_data:
                         user_data[key] = value
@@ -2131,11 +2215,13 @@ class OAuthManager(OAuthSessionRefresher):
                                     emails = await resp.json()
                                     # use the primary email as the user's email
                                     primary_email = next(
-                                        (e['email'] for e in emails if e.get('primary')),
+                                        (e for e in emails if e.get('primary') and e.get('email')),
                                         None,
                                     )
                                     if primary_email:
-                                        email = primary_email
+                                        email = primary_email['email']
+                                        user_data['email'] = email
+                                        user_data['email_verified'] = primary_email.get('verified') is True
                                     else:
                                         log.warning('No primary email found in GitHub response')
                                         raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
@@ -2168,8 +2254,7 @@ class OAuthManager(OAuthSessionRefresher):
                     # Check if the user exists by email
                     user = await Users.get_user_by_email(email, db=db)
                     if user and not user.archived_at:
-                        # Update the user with the new oauth sub
-                        user = await Users.update_user_oauth_by_id(user.id, provider, sub, db=db) or user
+                        user = await merge_account_by_email(user, provider, sub, user_data)
 
             if user and user.archived_at:
                 raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
@@ -2227,7 +2312,8 @@ class OAuthManager(OAuthSessionRefresher):
                             OAUTH_PROVIDERS[provider].get('picture_url', ''),
                         )
                         processed_picture_url = await self._process_picture_url(
-                            new_picture_url, token.get('access_token')
+                            new_picture_url,
+                            self._picture_token(provider, new_picture_url, token.get('access_token')),
                         )
                         if processed_picture_url and processed_picture_url != user.profile_image_url:
                             updated_user = await Users.update_user_profile_image_url_by_id(
@@ -2262,7 +2348,10 @@ class OAuthManager(OAuthSessionRefresher):
                             OAUTH_PROVIDERS[provider].get('picture_url', ''),
                         )
                         picture_url = (
-                            await self._process_picture_url(picture_url, token.get('access_token')) or '/user.png'
+                            await self._process_picture_url(
+                                picture_url, self._picture_token(provider, picture_url, token.get('access_token'))
+                            )
+                            or '/user.png'
                         )
                     else:
                         picture_url = '/user.png'

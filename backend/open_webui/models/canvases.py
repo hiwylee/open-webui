@@ -1,7 +1,7 @@
 import time
 import uuid
 
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, json_long_text, text_sort_key
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.comments import delete_resource_comments
 from open_webui.models.notifications import emit_changes
@@ -224,7 +224,7 @@ class CanvasTable:
                 stmt = stmt.filter(
                     or_(
                         Canvas.title.ilike(f'%{word}%'),
-                        Canvas.data['search_text'].as_string().ilike(f'%{word}%'),
+                        json_long_text(Canvas.data['search_text']).ilike(f'%{word}%'),
                     )
                 )
 
@@ -244,7 +244,7 @@ class CanvasTable:
 
             stmt = self._has_permission(db, stmt, filter, permission=filter.get('permission') or 'read')
 
-            order_by = {'name': Canvas.title, 'created_at': Canvas.created_at}.get(
+            order_by = {'name': text_sort_key(Canvas.title), 'created_at': Canvas.created_at}.get(
                 filter.get('order_by'), Canvas.updated_at
             )
             stmt = stmt.order_by(order_by.asc() if filter.get('direction') == 'asc' else order_by.desc(), Canvas.id)

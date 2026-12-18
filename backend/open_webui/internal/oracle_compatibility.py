@@ -3,8 +3,62 @@
 import json
 import os
 
-from sqlalchemy import JSON, Boolean, String, Table, Text, UniqueConstraint, case, event, func, literal, or_, type_coerce
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    String,
+    Table,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+    case,
+    event,
+    func,
+    literal,
+    literal_column,
+    or_,
+    type_coerce,
+)
 from sqlalchemy.sql import quoted_name
+
+
+# Columns upstream declares nullable although its API models require a string.
+REQUIRED_TEXT = {
+    'channel': {'name'},
+    'chat': {'title'},
+    'file': {'filename'},
+    'folder': {'name'},
+    'function': {'content'},
+    'group': {'name', 'description'},
+    'knowledge': {'name', 'description'},
+    'memory': {'content'},
+    'message': {'content'},
+    'message_reaction': {'name'},
+    'model': {'name'},
+    'note': {'title'},
+    'prompt': {'name', 'content'},
+    'shared_chat': {'title'},
+    'skill': {'name', 'content'},
+    'tool': {'name', 'content'},
+}
+
+
+class _EmptyString(TypeDecorator):
+    """Oracle stores '' as NULL. Read it back as the empty string the application saved."""
+
+    cache_ok = True
+    impl = Text
+
+    def __init__(self, inner=None):
+        super().__init__()
+        self.inner = inner or Text()
+        self.impl = self.inner
+
+    def copy(self, **kwargs):
+        return _EmptyString(self.inner)
+
+    def process_result_value(self, value, dialect):
+        return '' if value is None else value
 
 
 def wallet_args():
@@ -48,6 +102,19 @@ class _OracleJSONPath:
         # Oracle requires a literal path. Let SQLAlchemy quote it at execution time.
         return func.json_value(self.column, literal(self.path, literal_execute=True), type_=String())
 
+    def as_clob(self):
+        # The default VARCHAR2(4000) result silently becomes NULL for longer values.
+        # A stored object or array reads as its JSON, like the other databases.
+        path = "'" + self.path.replace("'", "''") + "' RETURNING CLOB"
+        return func.coalesce(
+            func.json_value(self.column, literal_column(path), type_=Text()),
+            func.json_query(self.column, literal_column(path + ' DISALLOW SCALARS'), type_=Text()),
+            type_=Text(),
+        )
+
+    def exists(self):
+        return func.json_exists(self.column, literal(self.path + '?(@.type() != "null")', literal_execute=True))
+
     def as_boolean(self):
         # JSON_VALUE alone returns the same string for true and "true".
         kind = func.json_value(self.column, literal(self.path + '.type()', literal_execute=True))
@@ -69,6 +136,15 @@ class _OracleBoolean(Boolean):
             if isinstance(value, bool):
                 return or_(self.expr != value, self.expr.is_(None))
             return super().is_not(value)
+
+
+def may_be_empty(table, column):
+    """Required text where the application legitimately saves ''. Tokens, states and references stay NOT NULL."""
+    return (
+        column in {'name', 'title', 'content'}
+        or (table, column) == ('chat_message', 'role')  # Imported messages may lack a role
+        or (column == 'user_id' and table in {'function_history', 'tool_history'})  # Built-ins have no owner
+    )
 
 
 def configure_metadata(metadata, json_field):
@@ -101,8 +177,16 @@ def configure_metadata(metadata, json_field):
         if table.name.lower() in {'file', 'group', 'prompt', 'user'}:
             table.name = quoted_name(table.name, True)
         keys = set(table.primary_key.columns)
+        fixed = set(keys)
         for constraint in list(table.constraints):
             if isinstance(constraint, UniqueConstraint):
+                fixed.update(constraint.columns)
+                if constraint.name == 'uq_channel_member_app':
+                    # Oracle treats (channel, NULL) as a duplicate key, which limits a
+                    # channel to one person. owui_0006 creates an equivalent index.
+                    keys.update(constraint.columns)
+                    table.constraints.remove(constraint)
+                    continue
                 if set(constraint.columns) == set(table.primary_key.columns):
                     table.constraints.remove(constraint)
                 else:
@@ -132,3 +216,12 @@ def configure_metadata(metadata, json_field):
                     'name', 'type', 'role', 'status', 'resource_type', 'archived_by', 'deleted_by', 'invited_by'
                 }:
                     column.type = String(4000)
+
+            if isinstance(column.type, String):
+                # NOT NULL would reject the empty strings that the other databases accept.
+                optional = not column.nullable and column not in fixed and may_be_empty(table.name, column.name)
+                if optional:
+                    column.nullable = True
+                    column.info['oracle_empty'] = True
+                if optional or column.name in REQUIRED_TEXT.get(table.name, ()):
+                    column.type = _EmptyString(column.type)

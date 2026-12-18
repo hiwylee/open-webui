@@ -32,7 +32,20 @@ from open_webui.env import (
     USE_SLIM,
 )
 from open_webui.utils.json_codec import JSONCodec
-from sqlalchemy import Dialect, MetaData, create_engine, event, func, literal, text, types
+from sqlalchemy import (
+    Dialect,
+    MetaData,
+    cast,
+    create_engine,
+    event,
+    func,
+    literal,
+    literal_column,
+    select,
+    text,
+    type_coerce,
+    types,
+)
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.declarative import declarative_base
@@ -623,17 +636,73 @@ def recursive_union(chain, step):
     """Oracle recursive CTEs require UNION ALL. Exclude cycles and duplicate paths."""
     if engine.dialect.name != 'oracle':
         return chain.union(step)
-    from sqlalchemy import select
 
     keys = ', '.join(column.name for column in chain.c)
     tree = chain.union_all(step).suffix_with(f"CYCLE {keys} SET cycle_flag TO 'Y' DEFAULT 'N'")
     return select(*tree.c).where(text("cycle_flag = 'N'")).distinct().subquery()
 
 
+def table_sql(model):
+    """The table name for raw SQL, with DATABASE_SCHEMA when configured."""
+    return engine.dialect.identifier_preparer.format_table(model.__table__)
+
+
 def text_equals(column, value):
     if engine.dialect.name == 'oracle' and value is not None:
         return func.dbms_lob.compare(column, literal(value, type_=types.Text())) == 0
     return column == value
+
+
+def claim_query(model, conditions, order_by, limit):
+    """Select due rows so that concurrent workers never claim the same one."""
+    stmt = select(model).where(*conditions).order_by(order_by)
+    if engine.dialect.name == 'oracle':
+        # ORA-02014 rules out row locks on a limited query. Pick the candidates in a
+        # subquery and repeat the conditions, which Oracle checks again under the lock.
+        ids = select(model.id).where(*conditions).order_by(order_by).limit(limit)
+        return stmt.where(model.id.in_(ids)).with_for_update(skip_locked=True)
+    stmt = stmt.limit(limit)
+    return stmt.with_for_update(skip_locked=True) if engine.dialect.name == 'postgresql' else stmt
+
+
+def json_as_text(column, type_=types.String):
+    """The serialized JSON of a column. Oracle stores it as a CLOB, which a cast would reject or truncate."""
+    if engine.dialect.name == 'oracle':
+        return type_coerce(column, types.Text)
+    return cast(column, type_)
+
+
+def json_not_null(column):
+    """Neither SQL NULL nor JSON null."""
+    if engine.dialect.name == 'oracle':
+        return func.dbms_lob.substr(column, 5, 1) != 'null'
+    return cast(column, types.String) != 'null'
+
+
+def json_long_text(path):
+    """JSON text of any length, for selecting or LIKE. Oracle cannot compare the CLOB with = or sort it."""
+    return path.as_clob() if engine.dialect.name == 'oracle' else path.as_string()
+
+
+def json_present(path):
+    """A value of any type is stored here. Oracle's as_string() reads objects and arrays as NULL."""
+    return path.exists() if engine.dialect.name == 'oracle' else path.as_string().is_not(None)
+
+
+def json_path_text(column, *path, returning='VARCHAR2(4000) TRUNCATE'):
+    """Oracle scalar JSON text. The default JSON_VALUE size silently yields NULL above 4000 bytes."""
+    keys = ''.join(f'."{key}"' for key in path)  # constants only, never user input
+    # Like Text.as_string(): a missing key, JSON null and a container all read as NULL.
+    return func.json_value(
+        column,
+        literal_column(f"'${keys}' RETURNING {returning}"),
+        type_=types.Text() if returning == 'CLOB' else types.String(4000),
+    )
+
+
+def json_path_number(column, *path):
+    keys = ''.join(f'."{key}"' for key in path)
+    return func.json_value(column, literal_column(f"'${keys}' RETURNING NUMBER NULL ON ERROR"), type_=types.Numeric())
 
 
 def text_sort_key(column):

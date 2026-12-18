@@ -100,15 +100,15 @@ async def main():
     def blocked(name):
         return False
 
-    assert await Groups.sync_oauth_memberships(ids[0], 'provider', ['그룹' + key], blocked) == (set(), {key})
-    assert await Groups.sync_oauth_memberships(ids[0], 'other', ['그룹' + key], blocked) == (set(), set())
-    assert await Groups.sync_oauth_memberships(ids[0], 'other', None, blocked) is None
-    assert await Groups.sync_oauth_memberships(ids[0], 'other', [], blocked) == (set(), set())
-    assert await Groups.sync_oauth_memberships(ids[0], 'provider', None, blocked) is None
+    assert await Groups.sync_oauth_memberships(ids[0], 'provider', ['그룹' + key], blocked) == (set(), {key}, True)
+    assert await Groups.sync_oauth_memberships(ids[0], 'other', ['그룹' + key], blocked) == (set(), set(), True)
+    assert await Groups.sync_oauth_memberships(ids[0], 'other', None, blocked) == (set(), set(), False)
+    assert await Groups.sync_oauth_memberships(ids[0], 'other', [], blocked) == (set(), set(), True)
+    assert await Groups.sync_oauth_memberships(ids[0], 'provider', None, blocked) == (set(), set(), False)
     async with get_async_db() as db:
         grant = select(GroupMember.oauth_provider).where(GroupMember.user_id == ids[0], GroupMember.group_id == key)
         assert await db.scalar(grant) == 'provider'
-    assert await Groups.sync_oauth_memberships(ids[0], 'provider', [], blocked) == ({key}, set())
+    assert await Groups.sync_oauth_memberships(ids[0], 'provider', [], blocked) == ({key}, set(), True)
     async with get_async_db() as db:
         assert (await db.execute(grant)).first() is None
 

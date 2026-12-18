@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, json_path_number
 from open_webui.utils.response import normalize_usage
 from open_webui.utils.session_records import has_pending_tool_approval, normalize_tool_output, recorded_timestamp
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -86,6 +86,8 @@ def _token_columns(dialect: str):
         extract = lambda key: cast(func.json_extract(ChatMessage.usage, f'$.{key}'), Integer)
     elif dialect == 'postgresql':
         extract = lambda key: cast(func.json_extract_path_text(ChatMessage.usage, key), Integer)
+    elif dialect == 'oracle':
+        extract = lambda key: func.trunc(json_path_number(ChatMessage.usage, key), type_=Integer)
     else:
         raise NotImplementedError(f'Unsupported dialect: {dialect}')
 

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from open_webui.utils.machines import machine_id_of
-from open_webui.internal.db import get_async_db
+from open_webui.internal.db import get_async_db, claim_query
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chat, ChatForm, Chats
 from open_webui.models.users import UserModel, Users
@@ -171,15 +171,8 @@ async def create_timer(
 async def claim_due_timers(now_ns: int, limit: int = 10) -> list[tuple[str, str]]:
     """Claim due timers, and running ones a restart or crash left behind."""
     async with get_async_db() as db:
-        stmt = (
-            select(Chat)
-            .where(Chat.timer_at <= now_ns)
-            .where(Chat.meta['status'].as_string().in_(['pending', 'running']))
-            .order_by(Chat.timer_at)
-            .limit(limit)
-        )
-        if db.bind.dialect.name == 'postgresql':
-            stmt = stmt.with_for_update(skip_locked=True)
+        due = [Chat.timer_at <= now_ns, Chat.meta['status'].as_string().in_(['pending', 'running'])]
+        stmt = claim_query(Chat, due, Chat.timer_at, limit)
 
         result = await db.execute(stmt)
 
@@ -281,7 +274,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
         async with parent_lock:
             async with get_async_db() as db:
                 stmt = select(Chat).where(Chat.id == parent_chat_id, Chat.user_id == timer.user_id)
-                if db.bind.dialect.name == 'postgresql':
+                if db.bind.dialect.name in ('postgresql', 'oracle'):
                     stmt = stmt.with_for_update()
                 result = await db.execute(stmt)
                 parent = result.scalar_one_or_none()

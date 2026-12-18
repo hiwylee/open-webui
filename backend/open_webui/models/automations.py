@@ -7,10 +7,10 @@ from uuid import uuid4
 from open_webui.models.notifications import emit_changes
 from open_webui.models.access_grants import AccessGrant, AccessGrantResponse, AccessGrants
 from open_webui.models.users import User, UserResponse
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, claim_query, json_as_text
 from open_webui.utils.misc import json_text_variants
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, String, Text, cast, delete, func, or_, select, update
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, Text, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -326,7 +326,7 @@ class AutomationTable:
 
             if query:
                 # Search the name column and the prompt inside the JSON data.
-                data_text = cast(Automation.data, String)
+                data_text = json_as_text(Automation.data)
                 stmt = stmt.filter(
                     or_(
                         Automation.name.ilike(f'%{query}%'),
@@ -520,31 +520,24 @@ class AutomationTable:
         Atomically claim due automations for execution.
 
         Advances next_run_at immediately so the row can never be
-        double-claimed. On PostgreSQL, uses FOR UPDATE SKIP LOCKED
+        double-claimed. PostgreSQL and Oracle use FOR UPDATE SKIP LOCKED
         for zero-contention distributed work claiming.
         """
         from open_webui.utils.auth import VERIFIED_USER_ROLES
 
         async with get_async_db_context(db) as db:
-            stmt = (
-                select(Automation)
+            conditions = [
+                Automation.is_active == True,
+                Automation.next_run_at <= now_ns,
+                select(User.id)
                 .where(
-                    Automation.is_active == True,
-                    Automation.next_run_at <= now_ns,
-                    select(User.id)
-                    .where(
-                        User.id == Automation.user_id,
-                        User.archived_at.is_(None),
-                        User.role.in_(VERIFIED_USER_ROLES),
-                    )
-                    .exists(),
+                    User.id == Automation.user_id,
+                    User.archived_at.is_(None),
+                    User.role.in_(VERIFIED_USER_ROLES),
                 )
-                .order_by(Automation.next_run_at)
-                .limit(limit)
-            )
-
-            if db.bind.dialect.name == 'postgresql':
-                stmt = stmt.with_for_update(skip_locked=True)
+                .exists(),
+            ]
+            stmt = claim_query(Automation, conditions, Automation.next_run_at, limit)
 
             result = await db.execute(stmt)
             rows = result.scalars().all()

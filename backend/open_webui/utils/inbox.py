@@ -3,6 +3,7 @@
 from collections import defaultdict
 from copy import deepcopy
 
+from open_webui.internal.db import engine, recursive_union
 from open_webui.models.notifications import Notification, insert_notifications
 from sqlalchemy import and_, case, false, or_, select, true, union
 from sqlalchemy.orm import load_only
@@ -133,12 +134,14 @@ def resource_queries(user, user_groups, config, admin_access=True):
 
     models = source_models()
     # UNION (not UNION ALL) terminates even if legacy folder data contains a cycle.
+    # Oracle rejects a WITH clause in front of the inbox UPDATEs, so keep it in the subquery.
+    oracle = engine.dialect.name == 'oracle'
     folders = (
         select(Folder.id)
         .where(or_(Folder.user_id == user.id, grant('folder', Folder.id)))
-        .cte('inbox_folders', recursive=True)
+        .cte('inbox_folders', recursive=True, nesting=oracle)
     )
-    folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
+    folders = recursive_union(folders, select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
     queries = {}
     # Comment rows check comments.enable themselves, so these also serve the activity feed.
     for kind in ('model', 'knowledge', 'prompt', 'skill', 'tool', 'note', 'canvas'):

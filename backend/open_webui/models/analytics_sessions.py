@@ -2,6 +2,7 @@
 
 import math
 
+from open_webui.internal.db import json_path_text, text_sort_key
 from open_webui.models.chat_messages import ChatMessage, _token_columns
 from open_webui.models.chats import Chat
 from open_webui.models.folders import Folder
@@ -13,21 +14,41 @@ from sqlalchemy import (
     JSON,
     Float,
     Integer,
+    String,
     Text,
     case,
     cast,
     distinct,
     func,
     literal,
+    literal_column,
     or_,
     select,
+    text,
     true,
     union_all,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+def is_oracle(db):
+    return db.get_bind().dialect.name == 'oracle'
+
+
+def text_type(db):
+    # Oracle can't compare CLOBs with = or IN, and these values are short labels.
+    return String(4000) if is_oracle(db) else Text
+
+
+def error_recorded(db):
+    stored = func.dbms_lob.substr(ChatMessage.error, 16, 1) if is_oracle(db) else cast(ChatMessage.error, Text)
+    return func.coalesce(stored, 'null').notin_(['null', '""', '{}', 'false'])
+
+
 def json_text(db, column, *path):
+    if is_oracle(db):
+        # JSON_VALUE reads scalars only; JSON_QUERY covers the containers the other dialects return as text.
+        return func.coalesce(json_path_text(column, *path), json_query_text(column, *path))
     if db.get_bind().dialect.name == 'sqlite':
         return func.json_extract(column, '$' + ''.join(f'.{key}' for key in path))
     return (
@@ -37,7 +58,16 @@ def json_text(db, column, *path):
     )
 
 
+def json_query_text(column, *path):
+    keys = ''.join(f'."{key}"' for key in path)
+    return func.json_query(
+        column, literal_column(f"'${keys}' RETURNING VARCHAR2(4000) TRUNCATE DISALLOW SCALARS"), type_=String(4000)
+    )
+
+
 def json_type(db, column):
+    if is_oracle(db):
+        return func.json_value(column, literal_column("'$.type()'"), type_=String())
     return func.json_type(column) if db.get_bind().dialect.name == 'sqlite' else func.json_typeof(column)
 
 
@@ -66,7 +96,7 @@ def chat_filters(db, group_id=None, query='', hide_subagents=False, model_id=Non
             )
         )
     if hide_subagents:
-        conditions.append(func.coalesce(json_text(db, Chat.meta, 'type'), '') != 'subagent')
+        conditions.append(func.coalesce(json_text(db, Chat.meta, 'type'), 'chat') != 'subagent')
     if model_id:
         conditions.append(
             select(ChatMessage.id)
@@ -86,11 +116,11 @@ def session_query(
     input_tokens, output_tokens = _token_columns(db.get_bind().dialect.name)
     assistant = ChatMessage.role == 'assistant'
     human = (ChatMessage.role == 'user') & (
-        func.coalesce(cast(json_text(db, ChatMessage.meta, 'internal'), Text), 'false').notin_(['true', '1'])
+        func.coalesce(cast(json_text(db, ChatMessage.meta, 'internal'), text_type(db)), 'false').notin_(['true', '1'])
     )
     timestamp = case((ChatMessage.created_at > 0, ChatMessage.created_at))
     recorded = assistant & (input_tokens.isnot(None) | output_tokens.isnot(None))
-    error = func.coalesce(cast(ChatMessage.error, Text), 'null').notin_(['null', '""', '{}', 'false'])
+    error = error_recorded(db)
     filters = message_filters(start_date, end_date)
     if chat_id:
         filters.append(ChatMessage.chat_id == chat_id)
@@ -190,7 +220,7 @@ async def list_sessions(
 ):
     statement, stats = session_query(db, **filters)
     order = {
-        'title': func.lower(Chat.title),
+        'title': func.lower(text_sort_key(Chat.title)),
         'user': func.lower(User.name),
         'recent': stats.c.last_active,
         'tokens': case((stats.c.recorded_responses > 0, stats.c.tokens)),
@@ -272,7 +302,10 @@ async def session_messages(
     content = case(
         (json_type(db, ChatMessage.content).in_(['text', 'string']), json_text(db, ChatMessage.content)), else_=None
     )
-    output_count = func.json_array_length(ChatMessage.output)
+    if is_oracle(db):
+        output_count = func.json_value(ChatMessage.output, literal_column("'$.size()' RETURNING NUMBER"), type_=Integer)
+    else:
+        output_count = func.json_array_length(ChatMessage.output)
     output_count = case((json_type(db, ChatMessage.output) == 'array', output_count), else_=0)
     rows = (
         (
@@ -322,7 +355,33 @@ def finite_number(value):
         return None
 
 
+# Fields read out of an output item; JSON_TABLE needs each one declared.
+OUTPUT_FIELDS = (
+    'type', 'name', 'call_id', 'status', 'error_type', 'started_at', 'ended_at', 'duration',
+    'arguments', 'output', 'content', 'summary', 'text', 'code', 'error',
+)  # fmt: skip
+
+
+def oracle_output_items():
+    columns = ', '.join(
+        f'v_{key} VARCHAR2(4000) TRUNCATE PATH \'$."{key}"\', '
+        f'q_{key} VARCHAR2(4000) TRUNCATE FORMAT JSON DISALLOW SCALARS PATH \'$."{key}"\''
+        for key in OUTPUT_FIELDS
+    )
+    # A lateral subquery, because SQLAlchemy wraps Oracle table functions in TABLE(), which JSON_TABLE rejects.
+    # '$[*]' would read a bare object as one item, hence the type check.
+    source = text(
+        "JSON_TABLE(CASE WHEN JSON_VALUE(chat_message.output, '$.type()') = 'array' THEN chat_message.output END, "
+        f"'$[*]' COLUMNS (ordinal FOR ORDINALITY, {columns})) item"
+    )
+    fields = [literal_column(f'item.{p}_{key}', String(4000)).label(f'{p}_{key}') for key in OUTPUT_FIELDS for p in 'vq']
+    items = select(literal_column('item.ordinal', Integer).label('ordinal'), *fields).select_from(source).lateral()
+    return items, items.c.ordinal - 1, lambda key: func.coalesce(items.c[f'v_{key}'], items.c[f'q_{key}'])
+
+
 def output_items(db):
+    if is_oracle(db):
+        return oracle_output_items()
     empty = literal('[]') if db.get_bind().dialect.name == 'sqlite' else cast(literal('[]'), JSON)
     output = case((json_type(db, ChatMessage.output) == 'array', ChatMessage.output), else_=empty)
     if db.get_bind().dialect.name == 'sqlite':
@@ -370,16 +429,16 @@ async def message_events(
     statement = (
         select(
             index.label('index'),
-            func.substr(cast(field('type'), Text), 1, 80).label('type'),
-            func.substr(cast(field('name'), Text), 1, 160).label('name'),
-            func.substr(cast(field('call_id'), Text), 1, 200).label('call_id'),
-            func.substr(cast(field('status'), Text), 1, 64).label('status'),
-            func.substr(cast(field('error_type'), Text), 1, 80).label('error_type'),
-            func.substr(cast(field('started_at'), Text), 1, 64).label('started_at'),
-            func.substr(cast(field('ended_at'), Text), 1, 64).label('ended_at'),
-            func.substr(cast(field('duration'), Text), 1, 64).label('duration_seconds'),
-            func.substr(cast(details, Text), 1, 2000).label('details'),
-            (func.length(cast(details, Text)) > 2000).label('truncated'),
+            func.substr(cast(field('type'), text_type(db)), 1, 80).label('type'),
+            func.substr(cast(field('name'), text_type(db)), 1, 160).label('name'),
+            func.substr(cast(field('call_id'), text_type(db)), 1, 200).label('call_id'),
+            func.substr(cast(field('status'), text_type(db)), 1, 64).label('status'),
+            func.substr(cast(field('error_type'), text_type(db)), 1, 80).label('error_type'),
+            func.substr(cast(field('started_at'), text_type(db)), 1, 64).label('started_at'),
+            func.substr(cast(field('ended_at'), text_type(db)), 1, 64).label('ended_at'),
+            func.substr(cast(field('duration'), text_type(db)), 1, 64).label('duration_seconds'),
+            func.substr(cast(details, text_type(db)), 1, 2000).label('details'),
+            (func.length(cast(details, text_type(db))) > 2000).label('truncated'),
         )
         .select_from(ChatMessage)
         .join(items, true())
@@ -425,7 +484,7 @@ async def session_trace(
         return None
     items, index, field = output_items(db)
     filters = [ChatMessage.chat_id == chat_id, *message_filters(start_date, end_date)]
-    error = func.coalesce(cast(ChatMessage.error, Text), 'null').notin_(['null', '""', '{}', 'false'])
+    error = error_recorded(db)
     # Metadata only. Tool arguments/results are fetched separately when an item is selected.
     messages = select(
         ChatMessage.id.label('message_id'),
@@ -435,12 +494,12 @@ async def session_trace(
         ChatMessage.model_id,
         literal('response').label('type'),
         ChatMessage.role.label('name'),
-        literal(None, Text).label('call_id'),
+        literal(None, text_type(db)).label('call_id'),
         case((error, 'failed'), (ChatMessage.done.is_not(False), 'completed'), else_='in_progress').label('status'),
-        literal(None, Text).label('error_type'),
+        literal(None, text_type(db)).label('error_type'),
         json_text(db, ChatMessage.meta, 'response_started_at').label('started_at'),
         json_text(db, ChatMessage.meta, 'response_ended_at').label('ended_at'),
-        literal(None, Text).label('duration_seconds'),
+        literal(None, text_type(db)).label('duration_seconds'),
     ).where(*filters, ChatMessage.role == 'assistant')
     outputs = (
         select(
@@ -449,7 +508,7 @@ async def session_trace(
             ChatMessage.created_at,
             ChatMessage.model_id,
             *[
-                func.substr(cast(field(key), Text), 1, size).label(key)
+                func.substr(cast(field(key), text_type(db)), 1, size).label(key)
                 for key, size in [
                     ('type', 80),
                     ('name', 160),
@@ -460,7 +519,7 @@ async def session_trace(
                     ('ended_at', 64),
                 ]
             ],
-            func.substr(cast(field('duration'), Text), 1, 64).label('duration_seconds'),
+            func.substr(cast(field('duration'), text_type(db)), 1, 64).label('duration_seconds'),
         )
         .select_from(ChatMessage)
         .join(items, true())
@@ -475,7 +534,7 @@ async def session_trace(
             func.max(case((saved.c.type == 'function_call', saved.c.index))).label('call_index'),
             func.max(case((saved.c.type == 'function_call_output', saved.c.index))).label('result_index'),
         )
-        .where(saved.c.call_id.isnot(None), saved.c.call_id != '')
+        .where(func.length(saved.c.call_id) > 0)
         .group_by(saved.c.message_id, saved.c.call_id)
         .subquery()
     )
@@ -520,6 +579,9 @@ async def session_trace(
         result['chart'] = await trace_chart(db, trace, session['responses'])
     normalize_durations(result['items'])
     return result
+
+
+NUMBER_TEXT = r'^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]{1,2})?$'
 
 
 async def trace_chart(db, trace, responses):
@@ -580,8 +642,10 @@ async def trace_chart(db, trace, responses):
         if db.get_bind().dialect.name == 'sqlite':
             valid_json = case((func.json_valid(column), column), else_='null')
             valid = func.json_type(valid_json).in_(['integer', 'real'])
+        elif is_oracle(db):
+            valid = func.regexp_like(column, NUMBER_TEXT)
         else:
-            valid = column.op('~')(r'^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]{1,2})?$')
+            valid = column.op('~')(NUMBER_TEXT)
         value = cast(case((valid & (func.length(column) <= 100), column)), Float)
         return case(((value >= 0) & (value < 1e100), value))
 

@@ -3,7 +3,7 @@ import time
 import uuid
 from typing import Optional
 
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, JSONField, get_async_db_context, json_long_text
 from open_webui.models.users import User, UserModel
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, BigInteger, Boolean, Column, Text, delete, func, or_, select
@@ -226,8 +226,8 @@ class FeedbackTable:
                         User.name.ilike(f'%{query_key}%'),
                         User.email.ilike(f'%{query_key}%'),
                         Feedback.data['model_id'].as_string().ilike(f'%{query_key}%'),
-                        Feedback.data['reason'].as_string().ilike(f'%{query_key}%'),
-                        Feedback.data['comment'].as_string().ilike(f'%{query_key}%'),
+                        json_long_text(Feedback.data['reason']).ilike(f'%{query_key}%'),
+                        json_long_text(Feedback.data['comment']).ilike(f'%{query_key}%'),
                     )
                     stmt = stmt.filter(query_filter)
                     count_stmt = count_stmt.filter(query_filter)

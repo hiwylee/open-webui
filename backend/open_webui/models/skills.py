@@ -5,7 +5,7 @@ from typing import Optional
 from fastapi import HTTPException
 from open_webui.models.notifications import emit_changes
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, json_as_text
 from open_webui.models.access_grants import AccessGrant, AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.skill_history import SkillHistories, SkillHistory
@@ -13,7 +13,7 @@ from open_webui.models.users import User, UserModel, UserResponse, Users
 from open_webui.utils.misc import json_text_variants
 from open_webui.utils.skill_files import SkillFile, SkillFileOperation, apply_operations, validate_files
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, BigInteger, Boolean, Column, String, Text, cast, delete, func, or_, select, update
+from sqlalchemy import JSON, BigInteger, Boolean, Column, String, Text, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -301,7 +301,7 @@ class SkillsTable:
                                 User.name.ilike(f'%{query_key}%'),
                                 User.email.ilike(f'%{query_key}%'),
                                 *(
-                                    cast(Skill.meta, String).icontains(variant, autoescape=True)
+                                    json_as_text(Skill.meta).icontains(variant, autoescape=True)
                                     for variant in json_text_variants(query_key)
                                 ),
                             )

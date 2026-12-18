@@ -10,7 +10,7 @@ import markdown
 from bs4 import BeautifulSoup
 from open_webui.models.notifications import emit_changes
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, text_sort_key, get_async_db_context
+from open_webui.internal.db import Base, text_sort_key, get_async_db_context, json_as_text, json_long_text
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.pins import Pins, ResourcePin, delete_resource_pins
@@ -27,7 +27,6 @@ from sqlalchemy import (
     Text,
     and_,
     case,
-    cast,
     delete,
     func,
     or_,
@@ -791,7 +790,7 @@ class NoteTable:
                             Note.folder_id.in_(select(Folder.id).where(func.lower(Folder.name) == value.lower()))
                         )
                     else:
-                        property_value = Note.meta['properties'][key]['value'].as_string()
+                        property_value = json_long_text(Note.meta['properties'][key]['value'])
                         if db.bind.dialect.name == 'sqlite':
                             # SQLite's json_extract returns JSON true and false as 1 and 0.
                             json_type = func.json_type(Note.meta['properties'][key], '$.value')
@@ -810,7 +809,8 @@ class NoteTable:
                                 func.replace(
                                     func.replace(
                                         func.coalesce(
-                                            Note.data['search_text'].as_string(), Note.data['content']['md'].as_string()
+                                            json_long_text(Note.data['search_text']),
+                                            json_long_text(Note.data['content']['md']),
                                         ),
                                         '-',
                                         '',
@@ -957,7 +957,7 @@ class NoteTable:
             result = await db.execute(
                 select(Note.id, Note.data).filter(
                     Note.user_id == owner_id,
-                    cast(Note.data, Text).like(f'%{file_id}%'),
+                    json_as_text(Note.data, Text).like(f'%{file_id}%'),
                 )
             )
             # The text filter only narrows candidates; authorization needs an exact attachment.

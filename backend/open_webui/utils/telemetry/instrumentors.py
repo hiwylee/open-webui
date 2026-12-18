@@ -162,7 +162,8 @@ def aiohttp_response_hook(span: Span, response: Union[TraceRequestExceptionParam
 def fastapi_excluded_urls():
     # Exclude before ASGI collects url.full, url.path or http.target.
     configured = os.getenv('OTEL_PYTHON_FASTAPI_EXCLUDED_URLS') or os.getenv('OTEL_PYTHON_EXCLUDED_URLS', '')
-    return ','.join(filter(None, (configured, r'/channels/webhooks/')))
+    credential_paths = (r'/channels/+webhooks/', r'/automations/+hooks/', r'/calendars?/+[^/]+/+publish/')
+    return ','.join(filter(None, (configured, *credential_paths)))
 
 
 class Instrumentor(BaseInstrumentor):

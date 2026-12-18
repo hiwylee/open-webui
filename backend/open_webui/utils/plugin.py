@@ -554,8 +554,10 @@ def install_frontmatter_requirements(requirements: str):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise RuntimeError('Unable to install plugin requirements') from None
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f'Unable to install plugin requirements (pip exit code {e.returncode})') from None
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f'Unable to install plugin requirements ({type(e).__name__})') from None
         _installed_requirements.update(new_reqs)
 
     else:

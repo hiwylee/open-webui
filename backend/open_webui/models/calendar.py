@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from open_webui.models.notifications import emit_changes
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, json_present
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.users import User, UserModel, UserResponse
@@ -411,14 +411,14 @@ class CalendarTable:
         """Claim subscribed calendars due a refresh.
 
         Moves source.next_sync_at forward by *step_ns* at once, so another
-        instance cannot claim the same calendar. On PostgreSQL, uses
+        instance cannot claim the same calendar. PostgreSQL and Oracle use
         FOR UPDATE SKIP LOCKED.
         """
         from open_webui.utils.auth import VERIFIED_USER_ROLES
 
         async with get_async_db_context(db) as db:
             stmt = select(Calendar).where(
-                Calendar.data[('source', 'url')].as_string().isnot(None),
+                json_present(Calendar.data[('source', 'url')]),
                 select(User.id)
                 .where(
                     User.id == Calendar.user_id,
@@ -427,7 +427,7 @@ class CalendarTable:
                 )
                 .exists(),
             )
-            if db.bind.dialect.name == 'postgresql':
+            if db.bind.dialect.name in ('postgresql', 'oracle'):
                 stmt = stmt.with_for_update(skip_locked=True)
             result = await db.execute(stmt)
             due = [c for c in result.scalars().all() if (c.data['source'].get('next_sync_at') or 0) <= now_ns][:limit]

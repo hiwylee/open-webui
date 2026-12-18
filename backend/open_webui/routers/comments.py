@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from open_webui.models.notifications import emit_changes
-from open_webui.internal.db import get_async_session
+from open_webui.internal.db import get_async_session, json_present
 from open_webui.models.comments import (
     Comment,
     CommentForm,
@@ -126,8 +126,8 @@ async def list_comments(db, user, resource, resource_type, resource_id, parent_i
     if anchored:
         query = query.where(
             or_(
-                Comment.meta['anchor'].as_string().is_not(None),
-                Comment.meta['position'].as_string().is_not(None),
+                json_present(Comment.meta['anchor']),
+                json_present(Comment.meta['position']),
             ),
             Comment.deleted_at.is_(None),
         )

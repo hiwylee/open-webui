@@ -6,7 +6,7 @@ import logging
 import time
 
 # local imports
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, JSONField, get_async_db_context, json_long_text
 from open_webui.utils.misc import sanitize_metadata
 from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import JSON, BigInteger, Column, String, Text, and_, delete, func, select
@@ -207,7 +207,7 @@ class FilesTable:
                 # Each JSON field read parses the whole data column, so read the error only on failure.
                 error = None
                 if status == 'failed':
-                    result = await db.execute(select(File.data['error'].as_string()).filter_by(id=id))
+                    result = await db.execute(select(json_long_text(File.data['error'])).filter_by(id=id))
                     error = result.scalar()
                 return {'status': status, 'error': error}
             except Exception:
@@ -521,7 +521,7 @@ class FilesTable:
 
             # Reading the status parses the extracted text, so only files that were never added are checked.
             result = await db.execute(
-                select(File.id, File.data['error'].as_string()).filter(
+                select(File.id, json_long_text(File.data['error'])).filter(
                     File.id.in_(files), File.data['status'].as_string() == 'failed'
                 )
             )

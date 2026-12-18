@@ -1,3 +1,4 @@
+from open_webui.internal.db import recursive_union
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.folders import Folder, FolderModel, Folders
 from open_webui.models.groups import Groups
@@ -43,7 +44,7 @@ def accessible_folder_ids(user_id: str, group_ids, permission: str = 'read'):
     folders = (
         select(Folder.id).where(or_(Folder.user_id == user_id, granted)).cte(f'{permission}_folders', recursive=True)
     )
-    folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
+    folders = recursive_union(folders, select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
     return select(folders.c.id)
 
 

@@ -3,7 +3,7 @@ import time
 import uuid
 from typing import Literal, Optional
 
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, JSONField, get_async_db_context, text_sort_key
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -179,6 +179,8 @@ class SharedChatsTable:
                     col = getattr(SharedChat, order_by, None)
                     if not col:
                         raise ValueError('Invalid order_by field')
+                    if order_by == 'title':
+                        col = text_sort_key(col)
                     if direction.lower() == 'asc':
                         stmt = stmt.order_by(col.asc())
                     elif direction.lower() == 'desc':

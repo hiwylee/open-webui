@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from fastapi import HTTPException
 from open_webui.models.notifications import emit_changes
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, JSONField, get_async_db_context, json_as_text
 from open_webui.models.access_grants import AccessGrant, AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.model_history import ModelHistories, ModelHistory, model_snapshot
@@ -22,7 +22,6 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
-    String,
     Text,
     bindparam,
     case,
@@ -457,7 +456,7 @@ class ModelsTable:
             result = await db.execute(
                 select(Model.id, Model.user_id, Model.meta).filter(
                     (Model.base_model_id.is_not(None) if not include_background else True),
-                    cast(Model.meta, String).like(f'%{file_id}%'),
+                    json_as_text(Model.meta).like(f'%{file_id}%'),
                 )
             )
             return {
@@ -530,6 +529,14 @@ class ModelsTable:
     def _tag_clause(db, tag: str):
         """Models tagged *tag*; an empty tag means untagged."""
         sqlite = db.bind.dialect.name == 'sqlite'
+        if db.bind.dialect.name == 'oracle':
+            if not tag:
+                return text("NOT JSON_EXISTS(model.meta, '$.tags[*]')")
+            return text(
+                "EXISTS (SELECT 1 FROM JSON_TABLE(model.meta, '$.tags[*]' COLUMNS "
+                "(name VARCHAR2(4000) PATH '$.name', value VARCHAR2(4000) PATH '$')) t "
+                'WHERE LOWER(COALESCE(t.name, t.value)) = LOWER(:tag_val))'
+            ).bindparams(bindparam('tag_val', tag, unique=True))
         if not tag:
             if sqlite:
                 return func.coalesce(func.json_array_length(Model.meta, '$.tags'), 0) == 0

@@ -922,10 +922,18 @@ DDL = (
 )
 
 
+def table_names():
+    """Catalog names in creation order."""
+    names = [statement.split('CREATE TABLE ', 1)[1].split()[0] for statement in DDL]
+    return [name[1:-1] if name.startswith('"') else name.upper() for name in names]
+
+
 def upgrade():
-    if not op.get_context().opts['adopt_existing']:
-        for statement in DDL:
-            op.get_bind().exec_driver_sql(statement.strip())
+    opts = op.get_context().opts
+    if not opts['adopt_existing']:
+        for name, statement in zip(table_names(), DDL, strict=True):
+            if name not in opts['resume_tables']:
+                op.get_bind().exec_driver_sql(statement.strip())
 
 
 def downgrade():

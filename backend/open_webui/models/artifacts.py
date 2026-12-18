@@ -1,7 +1,7 @@
 import time
 
 from fastapi import HTTPException
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, text_sort_key
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.artifact_history import ArtifactHistories, ArtifactHistory
 from open_webui.models.pins import delete_resource_pins
@@ -207,7 +207,7 @@ class ArtifactTable:
 
             stmt = self._has_permission(db, stmt, filter, permission=filter.get('permission') or 'read')
 
-            order_by = {'name': Artifact.title, 'created_at': Artifact.created_at}.get(
+            order_by = {'name': text_sort_key(Artifact.title), 'created_at': Artifact.created_at}.get(
                 filter.get('order_by'), Artifact.updated_at
             )
             stmt = stmt.order_by(order_by.asc() if filter.get('direction') == 'asc' else order_by.desc(), Artifact.id)

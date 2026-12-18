@@ -15,6 +15,22 @@ from sqlalchemy import create_engine, make_url
 
 BACKEND = Path(__file__).resolve().parents[1] / 'backend'
 INI = 'open_webui/alembic-oracle.ini'
+CRASH = '''
+import os
+from sqlalchemy import Engine, event
+
+seen = 0
+
+@event.listens_for(Engine, 'before_cursor_execute')
+def crash(conn, cursor, statement, parameters, context, executemany):
+    global seen
+    if statement.startswith('CREATE TABLE ') and 'owui_oracle' not in statement:
+        if seen == {count}:
+            os._exit(9)
+        seen += 1
+
+import open_webui.config
+'''
 
 
 def main():
@@ -47,6 +63,46 @@ def main():
     def run(*command):
         subprocess.run([sys.executable, *command], cwd=BACKEND, env=env, check=True, timeout=180)
 
+    # Each table commits on its own. Kill two attempts inside owui_0001, then resume.
+    for count, total in ((10, 10), (25, 35)):
+        code = CRASH.format(count=count)
+        assert subprocess.run([sys.executable, '-c', code], cwd=BACKEND, env=env, timeout=180).returncode == 9
+        with engine.connect() as conn:
+            # The lock and version tables come first.
+            assert conn.exec_driver_sql('SELECT count(*) FROM user_tables').scalar_one() == total + 2
+            assert conn.exec_driver_sql('SELECT count(*) FROM owui_oracle_version').scalar_one() == 0
+
+    # Data means that the tables are not leftovers of this migration.
+    insert = "INSERT INTO access_grant VALUES ('probe', 'a', 'b', 'c', 'd', 'e', 1)"
+    with engine.begin() as conn:
+        conn.exec_driver_sql(insert)
+    refused = subprocess.run([sys.executable, '-m', 'alembic', '-c', INI, 'upgrade', 'head'], cwd=BACKEND, env=env,
+                             capture_output=True, text=True, timeout=180)
+    assert refused.returncode and 'is incompatible' in refused.stderr
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql('SELECT count(*) FROM user_tables').scalar_one() == 37
+        conn.exec_driver_sql("DELETE FROM access_grant WHERE id = 'probe'")
+
+    # Neither are tables that somebody altered.
+    for change, undo in (
+        ('ADD (note CLOB)', 'DROP (note)'),
+        ("ADD CONSTRAINT ck_probe CHECK (permission <> 'x')", 'DROP CONSTRAINT ck_probe'),
+        ("ADD CHECK (permission <> 'x')", None),
+    ):
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'ALTER TABLE access_grant {change}')
+        refused = subprocess.run([sys.executable, '-m', 'alembic', '-c', INI, 'upgrade', 'head'], cwd=BACKEND, env=env,
+                                 capture_output=True, text=True, timeout=180)
+        assert refused.returncode and 'is incompatible' in refused.stderr
+        with engine.begin() as conn:
+            if undo is None:
+                name = conn.exec_driver_sql(
+                    "SELECT constraint_name FROM user_constraints WHERE table_name = 'ACCESS_GRANT' "
+                    "AND search_condition_vc LIKE 'permission%'"
+                ).scalar_one()
+                undo = f'DROP CONSTRAINT {name}'
+            conn.exec_driver_sql(f'ALTER TABLE access_grant {undo}')
+
     run('-m', 'alembic', '-c', INI, 'upgrade', 'owui_0001')
     with engine.begin() as conn:
         assert conn.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalar_one() == 'owui_0001'
@@ -60,7 +116,7 @@ def main():
 
     run('-c', 'import open_webui.config')
     with engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalar_one() == 'owui_0005'
+        assert conn.exec_driver_sql('SELECT version_num FROM owui_oracle_version').scalar_one() == 'owui_0006'
         assert conn.exec_driver_sql("SELECT updated_at FROM config WHERE key='probe'").scalar_one() == 123
         assert conn.exec_driver_sql('SELECT count(*) FROM user_tables').scalar_one() == 62
     print('PASS Oracle phase recovery, concurrent startup, repeat startup and data preservation')

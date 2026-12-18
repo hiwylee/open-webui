@@ -435,7 +435,11 @@ class GroupTable:
 
                 if 'share' in filter:
                     share_value = filter['share']
-                    stmt = stmt.filter(Group.data.op('->>')('share') == str(share_value))
+                    if db.bind.dialect.name == 'oracle':
+                        share = Group.data['share'].as_string()
+                    else:
+                        share = Group.data.op('->>')('share')
+                    stmt = stmt.filter(share == str(share_value))
 
             # Get total count
             count_result = await db.execute(select(func.count()).select_from(stmt.subquery()))
@@ -716,29 +720,48 @@ class GroupTable:
         return True
 
     async def sync_oauth_memberships(self, user_id: str, provider: str, names: list[str] | None, blocked):
-        """Change only direct grants made by this provider, under the hierarchy lock."""
+        """Return removed and added effective group IDs, and whether the claim is adequate for login."""
         if not provider:
             raise ValueError('Missing OAuth provider')
+        requested = set(names or ())
+        query = (
+            select(Group.id, Group.name, GroupMember)
+            .outerjoin(GroupMember, and_(GroupMember.group_id == Group.id, GroupMember.user_id == user_id))
+            .where(or_(GroupMember.id.is_not(None), Group.name.in_(requested)))
+        )
+
+        async def plan(session):
+            grants, managed, target = {}, set(), set()
+            verified = True
+            for gid, name, grant in await session.execute(query):
+                grants[gid] = grant
+                held = grant is not None and provider in grant.provider_grants()
+                if held:
+                    managed.add(gid)
+                if blocked(name):
+                    continue
+                if name in requested or (names is None and held):
+                    target.add(gid)
+                if names is None and held:
+                    verified = False
+            return grants, managed ^ target, target, verified
+
+        # Read-only logins do not need the hierarchy write lock. Recompute after locking before mutating.
+        async with get_async_db() as session:
+            _, changes, _, verified = await plan(session)
+        if not changes:
+            return set(), set(), verified
+
+        removed, added = set(), set()
         async with hierarchy_transaction() as session:
-            groups = {gid: name for gid, name in await session.execute(select(Group.id, Group.name))
-                      if not blocked(name)}
-            grants = {
-                grant.group_id: grant for grant in await session.scalars(
-                    select(GroupMember).where(GroupMember.user_id == user_id)
-                )
-            }
-            managed = {gid for gid, grant in grants.items() if gid in groups and provider in grant.provider_grants()}
-            if names is None:
-                return None if managed else (set(), set())
-            requested = set(names)
-            target = {gid for gid, name in groups.items() if name in requested}
-            removed, added = set(), target - grants.keys()
+            grants, changes, target, verified = await plan(session)
             now = int(time.time())
-            for gid in managed ^ target:
-                grant = grants.get(gid)
+            for gid in changes:
+                grant = grants[gid]
                 if grant is None:
                     session.add(GroupMember(id=str(uuid.uuid4()), group_id=gid, user_id=user_id,
                                             oauth_provider=provider, created_at=now, updated_at=now))
+                    added.add(gid)
                     continue
                 providers = grant.provider_grants()
                 if gid in target:
@@ -756,7 +779,7 @@ class GroupTable:
                 await session.execute(update(Group).where(Group.id.in_(removed | added)).values(updated_at=now))
         if removed or added:
             await refresh_group_sessions([user_id])
-        return removed, added
+        return removed, added, verified
 
     async def add_users_to_group(
         self, id: str, user_ids: Optional[list[str]] = None, db: Optional[AsyncSession] = None

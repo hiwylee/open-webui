@@ -6,8 +6,20 @@ from sqlalchemy import CheckConstraint, UniqueConstraint
 from sqlalchemy.sql import operators
 
 
-def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False, baseline=False):
-    """Reject incompatible tables before recording a baseline. Ignore unrelated tables."""
+# Unique function-based indexes from owui_0006. The ORM metadata cannot describe them.
+FUNCTION_INDEXES = {
+    'UQ_CHANNEL_MEMBER_APP': ('CHANNEL_MEMBER', ('CASEWHENAPP_IDISNOTNULLTHENCHANNEL_IDEND', 'APP_ID')),
+    'UQ_USER_EMAIL_LOWER': ('user', ('LOWER(EMAIL)',)),
+}
+
+
+def verify_oracle_schema(
+    connection, metadata, *, allow_missing_indexes=False, allow_missing_unique=False, baseline=False, only=None
+):
+    """Reject incompatible tables before recording a baseline. Ignore unrelated tables.
+
+    A baseline predates owui_0003 and later. `only` limits the check to some physical table names.
+    """
     dialect = connection.dialect
     if dialect.name != 'oracle' or not metadata.tables:
         raise RuntimeError('Oracle baseline verification requires Oracle and populated model metadata')
@@ -22,7 +34,7 @@ def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False, b
     owner = rows('SELECT USER FROM dual').scalar_one()
     if metadata.schema and name(metadata.schema) != owner:
         raise RuntimeError('Oracle schema verification requires the schema owner')
-    tables = {name(t.name): t for t in metadata.tables.values()}
+    tables = {name(t.name): t for t in metadata.tables.values() if only is None or name(t.name) in only}
     errors = []
     missing = set()
     physical = set(rows("SELECT table_name FROM user_tables WHERE temporary='N'").scalars())
@@ -108,7 +120,9 @@ def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False, b
                 valid = dtype == 'NUMBER' and scale in (0, None) and (precision or 38) >= minimum
             else:
                 valid = dtype == expected
-            if not valid or (nullable == 'Y') != col.nullable:
+            # owui_0006 drops NOT NULL where the application saves empty strings.
+            relaxed = baseline and col.info.get('oracle_empty')
+            if not valid or ((nullable == 'Y') != col.nullable and not relaxed):
                 errors.append(f'{table}.{key}: expected {expected} nullable={col.nullable}, '
                               f'found {dtype} length={length} precision={precision} scale={scale} nullable={nullable}')
         for extra, details in actual.items():
@@ -123,7 +137,10 @@ def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False, b
         expected_unique = {
             tuple(name(c.name) for c in con.columns) for con in model.constraints if isinstance(con, UniqueConstraint)
         }
-        if unique_keys('U') != expected_unique:
+        actual_unique = unique_keys('U')
+        if baseline and table == 'CHANNEL_MEMBER':
+            actual_unique.discard(('CHANNEL_ID', 'APP_ID'))  # Replaced by owui_0006
+        if actual_unique != expected_unique:
             errors.append(f'{table}: unique constraint mismatch')
         for constraint in model.constraints:
             if isinstance(constraint, CheckConstraint) and constraint.name:
@@ -143,10 +160,22 @@ def verify_oracle_schema(connection, metadata, *, allow_missing_indexes=False, b
                 expected_cols.append((name(expr.element.name if desc else expr.name), 'DESC' if desc else 'ASC'))
             if not any(t == table and unique == index.unique and cols == expected_cols
                        for (t, _, unique), cols in indexes.items()):
-                if allow_missing_indexes and not index.unique and name(index.name) not in definitions:
-                    missing.add(name(index.name))
+                # Index names inherit quoting from tables such as "file", and a quoted
+                # name ignores upper(). The frozen DDL creates them all in upper case.
+                index_name = str(index.name).upper()
+                optional = allow_missing_unique or not index.unique
+                if allow_missing_indexes and optional and index_name not in definitions:
+                    missing.add(index_name)
                 else:
                     errors.append(f'{table}: missing or incompatible index {index.name}')
+
+    if not baseline:
+        for index, (table, expected_cols) in FUNCTION_INDEXES.items():
+            actual_cols = tuple(
+                ''.join(str(col).replace('"', '').split()).upper() for col, _ in indexes.get((table, index, True), ())
+            )
+            if actual_cols != expected_cols:
+                errors.append(f'{table}: missing or incompatible index {index.lower()}')
 
     if errors:
         raise RuntimeError(f'Oracle schema {owner} is incompatible ({len(errors)} differences): ' + '; '.join(errors[:15]))

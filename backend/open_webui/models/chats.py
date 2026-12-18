@@ -15,7 +15,7 @@ from open_webui.models.chat_views import ChatViewState
 from open_webui.models.notifications import emit_changes
 from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, text_sort_key, JSONField, get_async_db, get_async_db_context, strip_nul_from_json
+from open_webui.internal.db import Base, text_sort_key, JSONField, get_async_db, get_async_db_context, strip_nul_from_json, table_sql
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.automations import AutomationRun
 from open_webui.models.chat_messages import ChatMessage, ChatMessages
@@ -143,13 +143,16 @@ def chat_search_message_content_match_sql(dialect_name: str, key: str) -> str:
         content = "json_extract(message.content, '$')"
     elif dialect_name == 'postgresql':
         content = "CASE WHEN json_typeof(message.content) = 'string' THEN message.content #>> '{}' END"
+    elif dialect_name == 'oracle':
+        # NULL for block lists, like the PostgreSQL branch. CLOB: the default return size is 4000 bytes.
+        content = "JSON_VALUE(message.content, '$' RETURNING CLOB)"
     else:
         raise NotImplementedError(f'Unsupported dialect: {dialect_name}')
 
     return f"""
     EXISTS (
         SELECT 1
-        FROM chat_message AS message
+        FROM {table_sql(ChatMessage)} message
         WHERE message.chat_id = Chat.id
         AND LOWER({content}) LIKE '%' || :{key} || '%'
     )
@@ -2551,7 +2554,9 @@ class ChatTable:
             result = await session.execute(
                 select(ChatMessage.chat_id, ChatMessage.user_id)
                 .where(
-                    ChatMessage.chat_id.in_(chat_ids), ChatMessage.role == 'user', func.trim(ChatMessage.user_id) != ''
+                    ChatMessage.chat_id.in_(chat_ids),
+                    ChatMessage.role == 'user',
+                    func.length(func.trim(ChatMessage.user_id)) > 0,
                 )
                 .distinct()
                 .order_by(ChatMessage.chat_id, ChatMessage.user_id)

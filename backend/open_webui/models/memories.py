@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import Literal
 
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, text_equals
 from open_webui.models.users import User, UserIdNameResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, BigInteger, Column, Index, String, Text, and_, delete, or_, select
@@ -249,9 +249,9 @@ class MemoriesTable:
                     path = operation.get('path')
                     owner = {} if folder_id else {'user_id': user_id}
                     result = await db.execute(
-                        select(Memory).filter_by(
-                            content=content, type=memory_type, path=path, folder_id=folder_id, **owner
-                        )
+                        select(Memory)
+                        .filter_by(type=memory_type, folder_id=folder_id, **owner)
+                        .where(text_equals(Memory.content, content), text_equals(Memory.path, path))
                     )
                     existing = result.scalars().first()
                     if existing:

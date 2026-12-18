@@ -7,10 +7,10 @@ from typing import List, Optional
 
 from cryptography.fernet import Fernet
 from open_webui.env import OAUTH_SESSION_TOKEN_ENCRYPTION_KEY
-from open_webui.internal.db import Base, get_async_db_context
+from open_webui.internal.db import Base, get_async_db_context, get_async_db
 from open_webui.utils.json_codec import JSONCodec
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import BigInteger, Column, Index, String, Text, delete, select, update
+from sqlalchemy import BigInteger, Column, Index, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -143,10 +143,43 @@ class OAuthSessionTable:
             log.error(f'Error creating OAuth session: {e}')
             return None
 
+    async def get_session_ids(self, user_id: str, provider: str, *, db: AsyncSession | None = None) -> set[str]:
+        async with get_async_db_context(db) as session:
+            return set(await session.scalars(select(OAuthSession.id).filter_by(user_id=user_id, provider=provider)))
+
+    async def replace_session(
+        self, user_id: str, provider: str, token: dict, *, expected_ids: set[str] | None = None
+    ) -> str | None:
+        """Store one session atomically, returning None if the sessions changed during authorization."""
+        from open_webui.models.users import User
+
+        async with get_async_db() as db:
+            if db.bind.dialect.name == 'sqlite':
+                await db.execute(text('BEGIN IMMEDIATE'))
+            # Concurrent callbacks take turns on the user row.
+            if await db.scalar(select(User.id).where(User.id == user_id).with_for_update()) is None:
+                return None
+            if expected_ids is not None and await self.get_session_ids(user_id, provider, db=db) != expected_ids:
+                return None
+            await db.execute(delete(OAuthSession).filter_by(user_id=user_id, provider=provider))
+            now = int(time.time())
+            session = OAuthSession(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                provider=provider,
+                token=self._encrypt_token(token),
+                expires_at=token.get('expires_at') or now + 3600,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(session)
+            await db.commit()
+            return session.id
+
     async def get_session_by_id(
-        self, session_id: str, db: Optional[AsyncSession] = None
+        self, session_id: str, db: Optional[AsyncSession] = None, *, raise_errors: bool = False
     ) -> Optional[OAuthSessionModel]:
-        """Get OAuth session by ID"""
+        """Get OAuth session by ID. With raise_errors, None always means that the session is gone."""
         try:
             async with get_async_db_context(db) as db:
                 result = await db.execute(select(OAuthSession).filter_by(id=session_id))
@@ -164,6 +197,8 @@ class OAuthSessionTable:
 
                 return None
         except Exception as e:
+            if raise_errors:
+                raise
             log.error(f'Error getting OAuth session by ID: {e}')
             return None
 

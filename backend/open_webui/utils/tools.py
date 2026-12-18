@@ -240,6 +240,7 @@ async def connect_mcp_server(
             if (
                 server_connection.get('type', '') == 'mcp'
                 and (server_connection.get('info') or {}).get('id') == server_id
+                and (server_connection.get('config') or {}).get('enable')
             ):
                 mcp_server_connection = server_connection
                 break

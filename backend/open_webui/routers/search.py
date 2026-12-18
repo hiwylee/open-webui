@@ -5,7 +5,7 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query
-from open_webui.internal.db import get_async_session, strip_nul_from_json
+from open_webui.internal.db import get_async_session, json_path_text, recursive_union, strip_nul_from_json, table_sql, text_sort_key
 from open_webui.models.access_grants import AccessGrant, AccessGrants, team_principal
 from open_webui.models.channels import ChannelMember, Channels
 from open_webui.models.chat_messages import ChatMessage
@@ -91,7 +91,8 @@ def chat_passage(data: dict, query: str) -> tuple[str, str | None]:
 def title_rank(title, query: str):
     if not query:
         return literal(3)
-    return case((func.lower(title) == query.lower(), 0), (title.ilike(pattern(query), escape='\\'), 1), else_=3)
+    # Queries are at most 500 characters, so the bounded Oracle sort key compares exactly.
+    return case((func.lower(text_sort_key(title)) == query.lower(), 0), (title.ilike(pattern(query), escape='\\'), 1), else_=3)
 
 
 def message_match_sql(table: str, dialect: str, key: str):
@@ -102,6 +103,19 @@ def message_match_sql(table: str, dialect: str, key: str):
             "CASE WHEN m.type = 'object' AND json_type(m.value, '$.content') = 'text' THEN m.value ->> 'content' END"
         )
         row_content = "CASE WHEN json_type(m.content) = 'text' THEN json_extract(m.content, '$') END"
+    elif dialect == 'oracle':
+        if table == 'chat':
+            return text(
+                f'EXISTS (SELECT 1 FROM {table_sql(ChatMessage)} m WHERE m.chat_id = chat.id '
+                f"AND LOWER(JSON_VALUE(m.content, '$' RETURNING CLOB)) LIKE :{key} ESCAPE '\\')"
+            )
+        sources = ' OR '.join(
+            f"EXISTS (SELECT 1 FROM JSON_TABLE({table}.chat, '{path}' COLUMNS "
+            f"(content CLOB PATH '$.content?(@.type() == \"string\")')) m "
+            f"WHERE LOWER(m.content) LIKE :{key} ESCAPE '\\')"
+            for path in ('$.history.messages.*', '$.messages[*]')
+        )
+        return text(f'({sources})')
     else:
         sources = [
             f"json_each(CASE WHEN json_typeof({table}.chat->'history'->'messages') = 'object' "
@@ -118,7 +132,7 @@ def message_match_sql(table: str, dialect: str, key: str):
     )
     if table == 'chat':
         return text(
-            'EXISTS (SELECT 1 FROM chat_message AS m WHERE m.chat_id = chat.id '
+            f'EXISTS (SELECT 1 FROM {table_sql(ChatMessage)} AS m WHERE m.chat_id = chat.id '
             f"AND lower({row_content}) LIKE :{key} ESCAPE '\\')"
         )
     return text(f'({legacy_match})')
@@ -164,7 +178,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
         .where(or_(Folder.user_id == user.id, granted('folder', Folder.id, True)))
         .cte('search_folders', recursive=True)
     )
-    folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
+    folders = recursive_union(folders, select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
     folder_rows = (
         await db.execute(
             select(Folder.id, Folder.name, Folder.parent_id, Folder.user_id).where(Folder.id.in_(select(folders.c.id)))
@@ -238,6 +252,11 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
     terms = terms_for(query)
     results = []
     dialect = db.bind.dialect.name
+
+    def seconds(nanoseconds):
+        value = nanoseconds.op('/')(literal(1_000_000_000))
+        # Oracle divides exactly and CAST rounds up; the others divide integers.
+        return func.trunc(value, type_=BigInteger) if dialect == 'oracle' else cast(value, BigInteger)
 
     def sharing_filter(owner):
         if sharing == 'mine':
@@ -357,11 +376,16 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
         )
         if scope:
             stmt = stmt.where(Note.folder_id.in_(scoped_folders))
-        stmt = apply_match(
-            stmt, Note, func.coalesce(Note.data['search_text'].as_string(), Note.data['content']['md'].as_string())
-        )
+        if dialect == 'oracle':
+            body = func.coalesce(
+                json_path_text(Note.data, 'search_text', returning='CLOB'),
+                json_path_text(Note.data, 'content', 'md', returning='CLOB'),
+            )
+        else:
+            body = func.coalesce(Note.data['search_text'].as_string(), Note.data['content']['md'].as_string())
+        stmt = apply_match(stmt, Note, body)
         rank = title_rank(Note.title, query) if query else case((pinned, 0), else_=3)
-        sources['note'] = (Note, stmt, rank, cast(Note.updated_at.op('/')(literal(1_000_000_000)), BigInteger))
+        sources['note'] = (Note, stmt, rank, seconds(Note.updated_at))
 
     if 'message' in enabled and kind in ('all', 'message') and not scope.startswith('folder:') and not chat_filtered:
         ids = [scope.removeprefix('channel:')] if scope else list(channel_map)
@@ -373,7 +397,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             Message,
             stmt,
             literal(3),
-            cast(Message.updated_at.op('/')(literal(1_000_000_000)), BigInteger),
+            seconds(Message.updated_at),
         )
 
     if not sources:

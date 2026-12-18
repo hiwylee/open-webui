@@ -82,6 +82,7 @@ from open_webui.utils.groups import apply_default_group_assignment
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.mfa import MFA_CONFIG_KEYS, MfaConfigForm, get_mfa_config, limit_account, update_mfa_config
 from open_webui.utils.misc import parse_duration, validate_email_format
+from open_webui.utils.oauth import merge_account_by_email
 from open_webui.utils.rate_limit import RateLimiter
 from pydantic import BaseModel, Field, StrictStr, field_validator
 from sqlalchemy.exc import IntegrityError
@@ -1807,7 +1808,7 @@ async def token_exchange(
         user = await Users.get_user_by_email(email, db=db)
         if user and not user.archived_at:
             # Link the OAuth sub to this user
-            user = await Users.update_user_oauth_by_id(user.id, provider, sub, db=db) or user
+            user = await merge_account_by_email(user, provider, sub, user_data)
 
     if user and user.archived_at:
         raise HTTPException(

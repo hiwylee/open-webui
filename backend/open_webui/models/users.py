@@ -7,7 +7,7 @@ import hashlib
 import time
 from typing import Literal, Optional
 from open_webui.env import DATABASE_USER_ACTIVE_STATUS_UPDATE_INTERVAL
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, JSONField, get_async_db_context, json_not_null, get_async_db
 from open_webui.utils.misc import throttle
 from open_webui.utils.validate import validate_image_url
 from pydantic import (
@@ -32,6 +32,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -531,7 +532,7 @@ class UsersTable:
         db: AsyncSession | None = None,
     ) -> dict:
         async with get_async_db_context(db) as session:
-            stmt = select(User).where(or_(User.oauth.cast(String) != 'null', User.scim.cast(String) != 'null'))
+            stmt = select(User).where(or_(json_not_null(User.oauth), json_not_null(User.scim)))
 
             if filter:
                 user_id = filter.get('id')
@@ -573,7 +574,7 @@ class UsersTable:
         async with get_async_db_context(db) as session:
             stmt = select(User).where(
                 User.id == id,
-                or_(User.oauth.cast(String) != 'null', User.scim.cast(String) != 'null'),
+                or_(json_not_null(User.oauth), json_not_null(User.scim)),
             )
             user = (await session.execute(stmt)).scalars().first()
             return UserModel.model_validate(user) if user else None
@@ -834,6 +835,23 @@ class UsersTable:
             provider_oauth['sub'] = str(sub)
             oauth[provider] = provider_oauth
             user.oauth = oauth
+            await session.commit()
+            return UserModel.model_validate(user)
+
+    async def link_oauth_sub(self, id: str, provider: str, sub: str, *, email: str) -> UserModel | None:
+        """Link an unlinked provider. None if the matched account changed or has another subject there."""
+        # Own the transaction: the check and the write need the same row lock.
+        async with get_async_db() as session:
+            if session.bind.dialect.name == 'sqlite':
+                await session.execute(text('BEGIN IMMEDIATE'))
+            user = await session.get(User, id, with_for_update=True)
+            if not user or user.archived_at or user.email != email:
+                return None
+            oauth = dict(user.oauth or {})
+            linked = dict(oauth[provider]) if isinstance(oauth.get(provider), dict) else {}
+            if linked.get('sub') is not None and str(linked['sub']) != sub:
+                return None
+            user.oauth = {**oauth, provider: {**linked, 'sub': sub}}
             await session.commit()
             return UserModel.model_validate(user)
 
