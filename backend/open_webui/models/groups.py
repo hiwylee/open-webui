@@ -26,6 +26,7 @@ from sqlalchemy import (
     update,
     text,
 )
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -252,11 +253,38 @@ def group_user_memberships(group_ids, include_inherited=False):
     )
 
 
+# DBMS_LOCK user locks, like PostgreSQL's transaction advisory lock, serialize hierarchy
+# changes only. Other DML on the table, such as team member updates, keeps running.
+# They need EXECUTE on DBMS_LOCK. Without it, lock the table as before.
+ORACLE_HIERARCHY_LOCK_IDS = {'group': 731947205, 'team': 731947206}
+ORACLE_HIERARCHY_LOCK_WAIT = 15
+_oracle_user_locks = True
+
+
 async def lock_oracle_hierarchy(db, model):
     """Serialize parent validation and mutation until this transaction ends."""
+    global _oracle_user_locks
     connection = await db.connection()
+    if _oracle_user_locks:
+        try:
+            await connection.exec_driver_sql(
+                'DECLARE result INTEGER; BEGIN '
+                'result := DBMS_LOCK.REQUEST(:lock_id, DBMS_LOCK.X_MODE, :wait, TRUE); '
+                # 4: this session already holds the lock.
+                "IF result NOT IN (0, 4) THEN RAISE_APPLICATION_ERROR(-20730, 'Hierarchy lock unavailable: ' || result); "
+                'END IF; END;',
+                {'lock_id': ORACLE_HIERARCHY_LOCK_IDS[model.__tablename__], 'wait': ORACLE_HIERARCHY_LOCK_WAIT},
+            )
+            return
+        except DBAPIError as exc:
+            # PLS-00201 surfaces as ORA-06550 when DBMS_LOCK is not granted. The failed
+            # statement rolls back alone in Oracle, so the transaction continues.
+            if 'PLS-00201' not in str(exc.orig):
+                raise
+            _oracle_user_locks = False
+            log.warning('EXECUTE on DBMS_LOCK is not granted. Group and team hierarchy changes lock their tables.')
     target = connection.dialect.identifier_preparer.format_table(model.__table__)
-    await connection.exec_driver_sql(f'LOCK TABLE {target} IN EXCLUSIVE MODE WAIT 15')
+    await connection.exec_driver_sql(f'LOCK TABLE {target} IN EXCLUSIVE MODE WAIT {ORACLE_HIERARCHY_LOCK_WAIT}')
 
 
 @asynccontextmanager

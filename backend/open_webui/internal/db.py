@@ -47,6 +47,7 @@ from sqlalchemy import (
     types,
 )
 from sqlalchemy.engine.url import make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
@@ -653,16 +654,41 @@ def text_equals(column, value):
     return column == value
 
 
-def claim_query(model, conditions, order_by, limit):
-    """Select due rows so that concurrent workers never claim the same one."""
+# Oracle 23ai runs FETCH FIRST with FOR UPDATE SKIP LOCKED as FOR UPDATE STOPKEY: it skips rows
+# that other workers hold and stops after the limit, as a queue needs. Releases that raise
+# ORA-02014 pick the candidates in a subquery instead, where locked ones use up the limit.
+_oracle_limited_row_locks = True
+
+
+def _oracle_error_code(exc):
+    return getattr((getattr(exc, 'orig', None) and exc.orig.args or [None])[0], 'code', None)
+
+
+async def claim_rows(db, model, conditions, order_by, limit):
+    """Lock up to `limit` due rows that no concurrent worker holds. Callers advance them before commit."""
+    global _oracle_limited_row_locks
     stmt = select(model).where(*conditions).order_by(order_by)
-    if engine.dialect.name == 'oracle':
-        # ORA-02014 rules out row locks on a limited query. Pick the candidates in a
-        # subquery and repeat the conditions, which Oracle checks again under the lock.
-        ids = select(model.id).where(*conditions).order_by(order_by).limit(limit)
-        return stmt.where(model.id.in_(ids)).with_for_update(skip_locked=True)
+    dialect = db.bind.dialect.name
+    if dialect == 'oracle':
+        if _oracle_limited_row_locks:
+            try:
+                return (await db.execute(stmt.limit(limit).with_for_update(skip_locked=True))).scalars().all()
+            except DBAPIError as exc:
+                if _oracle_error_code(exc) != 2014:
+                    raise
+                _oracle_limited_row_locks = False
+                log.info(
+                    'Oracle rejects FETCH FIRST with FOR UPDATE (ORA-02014). Claiming through a candidate subquery.'
+                )
+        # Oracle checks the repeated conditions again under the lock.
+        candidates = select(model.id).where(*conditions).order_by(order_by).limit(limit)
+        return (
+            (await db.execute(stmt.where(model.id.in_(candidates)).with_for_update(skip_locked=True))).scalars().all()
+        )
     stmt = stmt.limit(limit)
-    return stmt.with_for_update(skip_locked=True) if engine.dialect.name == 'postgresql' else stmt
+    if dialect == 'postgresql':
+        stmt = stmt.with_for_update(skip_locked=True)
+    return (await db.execute(stmt)).scalars().all()
 
 
 def json_as_text(column, type_=types.String):

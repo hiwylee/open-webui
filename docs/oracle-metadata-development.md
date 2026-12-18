@@ -41,7 +41,9 @@ Back up existing schemas before adoption. The verifier compares model tables, co
 
 If the initial table creation is interrupted, restart the service. It resumes only when the version table is empty and the existing tables are an unchanged, empty prefix of the frozen DDL, created after the version table. In every other case it stops without changing anything. Then stop all startup workers. Capture the Oracle error, back up the partial schema and compare the catalog with the frozen DDL in `migrations_oracle/versions/owui_0001_tables.py`. Resolve the original cause. Restore a verified backup or have the owner reconcile only confirmed missing objects in dependency order. Run `upgrade head` and then `current` before restarting. The adoption check for other schemas deliberately stops on missing tables. When `DATABASE_MIGRATION_URL` differs from `DATABASE_URL`, startup compares both database and PDB identities. If the connections use different default schemas in the same PDB, set `DATABASE_SCHEMA` to the migration owner so the application addresses the same tables. The adoption check allows extra nullable or defaulted columns. Review additional CHECK constraints and unique indexes separately because they can still reject application writes.
 
-The fork configures both the synchronous startup engine and asynchronous request engine. Oracle-specific mappings handle quoted names, bounded key columns, CLOB-backed JSON, JSON path access and Boolean predicates. Config writes use MERGE. Group and team queries use recursive UNION ALL with cycle detection and deduplication. Group and team hierarchy changes use an exclusive table lock with a 15-second wait. Verify these operations as the runtime account before enabling cross-schema writes. Avoid granting broad system privileges to resolve a lock failure.
+The fork configures both the synchronous startup engine and asynchronous request engine. Oracle-specific mappings handle quoted names, bounded key columns, CLOB-backed JSON, JSON path access and Boolean predicates. Config writes use MERGE. Group and team queries use recursive UNION ALL with cycle detection and deduplication. Group and team hierarchy changes take a transaction-scoped `DBMS_LOCK` user lock, like the PostgreSQL advisory lock, with a 15-second wait. It serializes hierarchy changes only, so team member updates and other row writes keep running. Grant `EXECUTE ON DBMS_LOCK` to the runtime account to use it. Without the grant the service logs a warning once and locks the group or team table in exclusive mode instead, which also holds back other writes to that table. Verify these operations as the runtime account before enabling cross-schema writes. Avoid granting broad system privileges to resolve a lock failure.
+
+Timer, automation and calendar workers claim due rows with `FETCH FIRST n ROWS ONLY FOR UPDATE SKIP LOCKED`. Oracle 23ai runs it as `FOR UPDATE STOPKEY`: rows that another worker holds are skipped and the next due rows are returned. A release that rejects the statement with ORA-02014 falls back to a candidate subquery, where rows locked elsewhere use up the limit until that worker commits. Calendar claims filter due subscriptions in SQL and lock only those.
 
 Oracle checks the JSON type of the internal chat flag. Store a Boolean. The string "true" does not count as true on Oracle or SQLite and may be coerced to true on PostgreSQL. Knowledge searches extract the body as a CLOB before applying the search window.
 
@@ -78,6 +80,8 @@ python scripts/test_metadata_dialects.py
 python scripts/test_oracle_vector.py
 ```
 
+`test_oracle_groups.py` and `test_oracle_locks.py` need migrated owners named `OWUI_GROUPCHECK` and `OWUI_LOCKCHECK`. Run them once with `EXECUTE ON DBMS_LOCK` granted and once without it to cover the user lock and the table lock fallback.
+
 ### SQLite rehearsal
 
 Stop writes, create a consistent SQLite backup and verify its integrity. Inventory all tables. Migrate related rows together, including `chat_message` for message bodies. Keep the SQLite Alembic revision separate. Compare counts and normalized row hashes before committing. Test password sign-in, chat retrieval and a restart. File storage, indexes and external models need independent verification. Do not infer production migration coverage from an empty table or a small fixture.
@@ -91,8 +95,9 @@ All paths are relative to `backend/open_webui/`.
 | `internal/db.py` | Applies Wallet arguments to both sync and async engines. Registers metadata hooks. The recursive query helper uses CYCLE and DISTINCT on Oracle. |
 | `internal/oracle_compatibility.py` | Validates Wallet settings. Handles reserved table names, constrained key widths, duplicate indexes, JSON null and path reads, and Boolean comparisons. |
 | `models/config.py` | Formats the MERGE target from the mapped table and its schema. In a concurrent primary-key race, seeding preserves the committed value and explicit upsert applies the requested value. Other keys in the batch must survive. |
-| `models/groups.py` | Uses the recursive helper for ancestors, descendants and inherited user memberships. |
+| `models/groups.py` | Uses the recursive helper for ancestors, descendants and inherited user memberships. Takes the hierarchy lock through `DBMS_LOCK`, or a table lock without the grant. |
 | `models/teams.py` | Uses the same helper for parent and child teams. |
+| `internal/db.py` `claim_rows` | Claims due timers, automations and calendars with FOR UPDATE STOPKEY, or the ORA-02014 fallback. |
 | `retrieval/vector/dbs/oracle23ai.py` | Array DML with LONG text and native JSON binds, CLOB fetches as strings, unlimited `get` and `query`, validated filter keys. |
 
 For a separate schema owner, set `DATABASE_SCHEMA` to the exact owner name. Grant the application account only the necessary object privileges. Test with a same-named config table in the login schema and verify that it is unchanged. This setting applies to ORM metadata. The vector client's raw SQL uses the connected account's current schema.

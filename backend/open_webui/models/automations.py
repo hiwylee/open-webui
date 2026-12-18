@@ -7,7 +7,7 @@ from uuid import uuid4
 from open_webui.models.notifications import emit_changes
 from open_webui.models.access_grants import AccessGrant, AccessGrantResponse, AccessGrants
 from open_webui.models.users import User, UserResponse
-from open_webui.internal.db import Base, get_async_db_context, claim_query, json_as_text
+from open_webui.internal.db import Base, get_async_db_context, claim_rows, json_as_text
 from open_webui.utils.misc import json_text_variants
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, Text, delete, func, or_, select, update
@@ -537,10 +537,7 @@ class AutomationTable:
                 )
                 .exists(),
             ]
-            stmt = claim_query(Automation, conditions, Automation.next_run_at, limit)
-
-            result = await db.execute(stmt)
-            rows = result.scalars().all()
+            rows = await claim_rows(db, Automation, conditions, Automation.next_run_at, limit)
 
             from open_webui.utils.automations import schedule_next_run
             from open_webui.utils.recurrence import RecurrenceEvaluationTimeout

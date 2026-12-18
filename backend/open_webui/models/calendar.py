@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from open_webui.models.notifications import emit_changes
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.internal.db import Base, get_async_db_context, json_present
+from open_webui.internal.db import Base, claim_rows, get_async_db_context, json_path_number, json_present
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
 from open_webui.models.users import User, UserModel, UserResponse
@@ -417,7 +417,7 @@ class CalendarTable:
         from open_webui.utils.auth import VERIFIED_USER_ROLES
 
         async with get_async_db_context(db) as db:
-            stmt = select(Calendar).where(
+            conditions = [
                 json_present(Calendar.data[('source', 'url')]),
                 select(User.id)
                 .where(
@@ -426,11 +426,17 @@ class CalendarTable:
                     User.role.in_(VERIFIED_USER_ROLES),
                 )
                 .exists(),
-            )
-            if db.bind.dialect.name in ('postgresql', 'oracle'):
-                stmt = stmt.with_for_update(skip_locked=True)
-            result = await db.execute(stmt)
-            due = [c for c in result.scalars().all() if (c.data['source'].get('next_sync_at') or 0) <= now_ns][:limit]
+            ]
+            if db.bind.dialect.name == 'oracle':
+                # Filter due calendars in SQL and lock only those, not every subscription.
+                next_sync_at = func.coalesce(json_path_number(Calendar.data, 'source', 'next_sync_at'), 0)
+                rows = await claim_rows(db, Calendar, [*conditions, next_sync_at <= now_ns], next_sync_at, limit)
+            else:
+                stmt = select(Calendar).where(*conditions)
+                if db.bind.dialect.name == 'postgresql':
+                    stmt = stmt.with_for_update(skip_locked=True)
+                rows = (await db.execute(stmt)).scalars().all()
+            due = [c for c in rows if (c.data['source'].get('next_sync_at') or 0) <= now_ns][:limit]
             for cal in due:
                 cal.data = {**cal.data, 'source': {**cal.data['source'], 'next_sync_at': now_ns + step_ns}}
             await db.commit()

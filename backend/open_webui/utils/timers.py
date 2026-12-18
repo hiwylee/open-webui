@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from open_webui.utils.machines import machine_id_of
-from open_webui.internal.db import get_async_db, claim_query
+from open_webui.internal.db import get_async_db, claim_rows
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chat, ChatForm, Chats
 from open_webui.models.users import UserModel, Users
@@ -172,12 +172,8 @@ async def claim_due_timers(now_ns: int, limit: int = 10) -> list[tuple[str, str]
     """Claim due timers, and running ones a restart or crash left behind."""
     async with get_async_db() as db:
         due = [Chat.timer_at <= now_ns, Chat.meta['status'].as_string().in_(['pending', 'running'])]
-        stmt = claim_query(Chat, due, Chat.timer_at, limit)
-
-        result = await db.execute(stmt)
-
         claimed = []
-        for row in result.scalars().all():
+        for row in await claim_rows(db, Chat, due, Chat.timer_at, limit):
             claim_id = str(uuid4())
             row.meta = {
                 **(row.meta or {}),
