@@ -450,12 +450,7 @@ class AuthsTable:
         db: AsyncSession | None = None,
     ) -> bool:
         """Remove a user and their auth credential in one transaction."""
-        async with get_async_db_context(db) as session:
-            if not await Users.delete_user_by_id(id, db=session):
-                return False
-            await session.execute(delete(Auth).where(Auth.id == id))
-            await session.commit()
-            return True
+        return await Users.delete_user_by_id(id, db=db)
 
 
 Auths = AuthsTable()  # singleton — module-level instance

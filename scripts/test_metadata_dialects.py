@@ -91,6 +91,37 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
     async def test_ping(self):
         await main.async_db_ping()
 
+    async def test_user_delete(self):
+        from open_webui.models.auths import Auth, Auths
+        from open_webui.models.groups import Group, GroupMember
+        from open_webui.models.teams import Team, TeamMember
+
+        async def rows(user_id):
+            async with get_async_db() as db:
+                counts = []
+                for model, column in ((User, User.id), (Auth, Auth.id), (GroupMember, GroupMember.user_id),
+                                      (TeamMember, TeamMember.user_id), (Chat, Chat.user_id)):
+                    counts.append(len((await db.execute(select(model).where(column == user_id))).all()))
+                return counts
+
+        group, team = uuid4().hex, uuid4().hex
+        await self.add(Group(id=group, user_id=self.bob.id, name='g', description='', **self.times),
+                       Team(id=team, user_id=self.bob.id, name='t', **self.times))
+        for user in (self.alice, self.bob):
+            await self.add(Auth(id=user.id, email=user.email, password='x'),
+                           GroupMember(id=uuid4().hex, group_id=group, user_id=user.id, **self.times),
+                           TeamMember(id=uuid4().hex, team_id=team, user_id=user.id, role='owner', **self.times))
+        await self.chat()
+
+        # A failure partway leaves everything in place, including group and team membership.
+        with mock.patch('open_webui.models.notifications.delete_user_notifications', side_effect=RuntimeError):
+            self.assertFalse(await Auths.delete_auth_by_id(self.alice.id))
+        self.assertEqual(await rows(self.alice.id), [1, 1, 1, 1, 1])
+
+        self.assertTrue(await Auths.delete_auth_by_id(self.alice.id))
+        self.assertEqual(await rows(self.alice.id), [0, 0, 0, 0, 0])
+        self.assertEqual(await rows(self.bob.id), [1, 1, 1, 1, 0])
+
     async def test_delete_all_files(self):
         from open_webui.models.knowledge import Knowledge, KnowledgeFile
         from open_webui.routers import files as files_router

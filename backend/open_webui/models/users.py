@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import logging
 import time
 from typing import Literal, Optional
 from open_webui.env import DATABASE_USER_ACTIVE_STATUS_UPDATE_INTERVAL
@@ -36,6 +37,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = logging.getLogger(__name__)
 
 # User DB Schema
 # Let every name entrusted to these records find its place,
@@ -937,43 +940,48 @@ class UsersTable:
             return UserModel.model_validate(user)
 
     async def delete_user_by_id(self, id: str, db: AsyncSession | None = None) -> bool:
+        """Delete a user, their credential and what goes with them in one transaction.
+
+        Group membership changes take the hierarchy lock, which needs a session of its own,
+        so *db* is not used for the writes. Either everything is deleted or nothing is.
+        """
+        from open_webui.models.access_grants import AccessGrant
+        from open_webui.models.auths import Auth
+        from open_webui.models.chat_views import ChatViewState
         from open_webui.models.chats import Chats
-        from open_webui.models.groups import Groups
-        from open_webui.models.teams import Teams
+        from open_webui.models.comments import cleanup_comments_for_deleted_user
+        from open_webui.models.folder_views import FolderViewState
+        from open_webui.models.groups import Group, GroupMember, hierarchy_transaction, refresh_group_sessions
+        from open_webui.models.notifications import delete_user_notifications, emit_changes
+        from open_webui.models.pins import ResourcePin
+        from open_webui.models.tasks import Task
+        from open_webui.models.teams import TeamMember
 
-        # Remove User from Groups and Teams
-        await Groups.remove_user_from_all_groups(id)
-        await Teams.remove_user_from_all_teams(id)
+        try:
+            async with hierarchy_transaction() as session:
+                group_ids = select(GroupMember.group_id).where(GroupMember.user_id == id)
+                await session.execute(update(Group).where(Group.id.in_(group_ids)).values(updated_at=int(time.time())))
+                await session.execute(delete(GroupMember).where(GroupMember.user_id == id))
+                # Unlike leaving, deleting a user may leave a team without an owner; admins act as owners.
+                await session.execute(delete(TeamMember).where(TeamMember.user_id == id))
 
-        # Delete User Chats
-        async with get_async_db_context(db) as session:
-            deleted_chats = await Chats.delete_chats_by_user_id(id, db=session)
-            if not deleted_chats:
-                return False  # chats deletion failed
-            from open_webui.models.comments import cleanup_comments_for_deleted_user
+                recipients = await Chats.delete_user_chat_rows(id, session)
+                await cleanup_comments_for_deleted_user(session, id)
+                await delete_user_notifications(id, db=session)
+                await session.execute(delete(ChatViewState).where(ChatViewState.user_id == id))
+                await session.execute(delete(FolderViewState).where(FolderViewState.user_id == id))
+                await session.execute(delete(ResourcePin).where(ResourcePin.user_id == id))
+                await session.execute(delete(AccessGrant).filter_by(principal_type='user', principal_id=id))
+                await session.execute(update(Task).where(Task.assignee_id == id).values(assignee_id=None))
+                await session.execute(delete(Auth).where(Auth.id == id))
+                await session.execute(delete(User).where(User.id == id))
+        except Exception as e:
+            log.error('Could not delete user: %s', type(e).__name__)
+            return False
 
-            await cleanup_comments_for_deleted_user(session, id)
-            from open_webui.models.notifications import delete_user_notifications
-
-            await delete_user_notifications(id, db=session)
-            from open_webui.models.chat_views import ChatViewState
-
-            await session.execute(delete(ChatViewState).where(ChatViewState.user_id == id))
-            from open_webui.models.folder_views import FolderViewState
-
-            await session.execute(delete(FolderViewState).where(FolderViewState.user_id == id))
-            from open_webui.models.pins import ResourcePin
-
-            await session.execute(delete(ResourcePin).where(ResourcePin.user_id == id))
-            from open_webui.models.access_grants import AccessGrant
-
-            await session.execute(delete(AccessGrant).filter_by(principal_type='user', principal_id=id))
-            from open_webui.models.tasks import Task
-
-            await session.execute(update(Task).where(Task.assignee_id == id).values(assignee_id=None))
-            await session.execute(delete(User).where(User.id == id))
-            await session.commit()
-            return True
+        await refresh_group_sessions([id])
+        await emit_changes(recipients)
+        return True
 
     async def get_user_api_key_hint_by_id(self, id: str, db: AsyncSession | None = None) -> str | None:
         async with get_async_db_context(db) as session:

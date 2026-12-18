@@ -3004,34 +3004,31 @@ class ChatTable:
         except Exception:
             return False
 
+    async def delete_user_chat_rows(self, user_id: str, session: AsyncSession) -> set:
+        """Delete a user's chats and the rows that hang off them. The caller commits and emits."""
+        from open_webui.models.shared_chats import SharedChat as SharedChatTable
+
+        user_chat_ids = select(Chat.id).filter_by(user_id=user_id)
+        await session.execute(delete(SharedChatTable).filter_by(user_id=user_id))
+        await session.execute(
+            update(AutomationRun).filter(AutomationRun.chat_id.in_(user_chat_ids)).values(chat_id=None)
+        )
+        recipients = await delete_resource_comments('chat', user_chat_ids, db=session)
+        await session.execute(delete(ChatMessage).filter(ChatMessage.chat_id.in_(user_chat_ids)))
+        await delete_resource_tags('chat', user_chat_ids, session)
+        await session.execute(delete(ChatViewState).where(ChatViewState.chat_id.in_(user_chat_ids)))
+        await session.execute(delete(Chat).filter_by(user_id=user_id))
+        return recipients
+
     async def delete_chats_by_user_id(self, user_id: str, db: AsyncSession | None = None) -> bool:
         try:
             async with get_async_db_context(db) as session:
-                await self.delete_shared_chats_by_user_id(user_id, db=session)
-
-                chat_id_subquery = select(Chat.id).filter_by(user_id=user_id).scalar_subquery()
-                await session.execute(
-                    update(AutomationRun)
-                    .filter(AutomationRun.chat_id.in_(select(Chat.id).filter_by(user_id=user_id)))
-                    .values(chat_id=None)
-                )
-                recipients = await delete_resource_comments(
-                    'chat', select(Chat.id).filter_by(user_id=user_id), db=session
-                )
-                await session.execute(
-                    delete(ChatMessage).filter(ChatMessage.chat_id.in_(select(Chat.id).filter_by(user_id=user_id)))
-                )
-                await delete_resource_tags('chat', select(Chat.id).filter_by(user_id=user_id), session)
-                await session.execute(
-                    delete(ChatViewState).where(ChatViewState.chat_id.in_(select(Chat.id).filter_by(user_id=user_id)))
-                )
-                await session.execute(delete(Chat).filter_by(user_id=user_id))
+                recipients = await self.delete_user_chat_rows(user_id, session)
                 await session.commit()
-                await emit_changes(recipients)
-
-                return True
         except Exception:
             return False
+        await emit_changes(recipients)
+        return True
 
     async def delete_chats_by_user_id_and_folder_id(
         self, user_id: str, folder_id: str, db: AsyncSession | None = None
