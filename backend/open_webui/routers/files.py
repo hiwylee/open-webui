@@ -43,7 +43,7 @@ from open_webui.models.files import (
     Files,
 )
 from open_webui.models.groups import Groups
-from open_webui.models.knowledge import Knowledges
+from open_webui.models.knowledge import KnowledgeFile, Knowledges
 from open_webui.models.users import Users
 from open_webui.retrieval.utils import is_full_text
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
@@ -55,6 +55,7 @@ from open_webui.storage.provider import Storage
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.misc import strict_match_mime_type
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -634,11 +635,17 @@ async def count_user_files(
 async def delete_all_files(
     request: Request, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)
 ):
+    files = await Files.get_files(db=db)
+    knowledge_ids = list((await db.scalars(select(KnowledgeFile.knowledge_id).distinct())).all())
     result = await Files.delete_all_files(db=db)
     if result:
         try:
-            await asyncio.to_thread(Storage.delete_all_files)
-            await ASYNC_VECTOR_DB_CLIENT.reset()
+            await asyncio.to_thread(Storage.delete_files, [file.path for file in files if file.path])
+            # Drop only file-derived vectors. A reset would also wipe memories and other collections.
+            # Knowledge bases hold nothing but file chunks, and every file is gone.
+            for collection_name in [*(f'file-{file.id}' for file in files), *knowledge_ids]:
+                if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=collection_name):
+                    await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=collection_name)
         except Exception as e:
             log.exception(e)
             log.error('Error deleting files')

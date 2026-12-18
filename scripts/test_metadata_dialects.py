@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from uuid import uuid4
 
 from sqlalchemy.engine import make_url
@@ -53,6 +54,7 @@ if __name__ == '__main__':
     from open_webui.routers import comments, notifications
     from open_webui.routers.search import search_workspace
     from open_webui.utils.timers import claim_due_timers
+    from sqlalchemy import select
     from sqlalchemy.exc import IntegrityError
 
 LONG = '한' * 3000  # 9,000 bytes, above the JSON_VALUE default
@@ -88,6 +90,37 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
 
     async def test_ping(self):
         await main.async_db_ping()
+
+    async def test_delete_all_files(self):
+        from open_webui.models.knowledge import Knowledge, KnowledgeFile
+        from open_webui.routers import files as files_router
+
+        file_ids = [uuid4().hex for _ in range(2)]
+        knowledge = uuid4().hex
+        await self.add(*(File(id=id, user_id=self.alice.id, filename='a.txt', path=f's3://bucket/app/{id}_a.txt',
+                              data={}, meta={}, **self.times) for id in file_ids),
+                       Knowledge(id=knowledge, user_id=self.alice.id, name='k', description='', **self.times))
+        await self.add(KnowledgeFile(id=uuid4().hex, knowledge_id=knowledge, file_id=file_ids[0],
+                                     user_id=self.alice.id, **self.times))
+        async with get_async_db() as db:
+            expected = set((await db.scalars(select(File.path))).all())
+
+        storage, vectors = mock.Mock(), mock.AsyncMock()
+        vectors.has_collection.return_value = True
+        with mock.patch.object(files_router, 'Storage', storage), \
+                mock.patch.object(files_router, 'ASYNC_VECTOR_DB_CLIENT', vectors), \
+                mock.patch.object(files_router, 'publish_event', mock.AsyncMock()):
+            async with get_async_db() as db:
+                await files_router.delete_all_files(SimpleNamespace(), user=self.alice, db=db)
+
+        self.assertEqual(set(storage.delete_files.call_args.args[0]), expected)
+        storage.delete_all_files.assert_not_called()
+        vectors.reset.assert_not_called()
+        dropped = {call.kwargs['collection_name'] for call in vectors.delete_collection.await_args_list}
+        self.assertLessEqual({f'file-{id}' for id in file_ids} | {knowledge}, dropped)
+        self.assertFalse(any(name.startswith('user-memory') for name in dropped))
+        async with get_async_db() as db:
+            self.assertEqual((await db.scalars(select(File.id))).all(), [])
 
     async def test_channels(self):
         form = CreateChannelForm(type='dm', name='', user_ids=[self.bob.id])

@@ -59,6 +59,23 @@ class StorageProvider(ABC):
     def delete_file(self, file_path: str) -> None:
         pass
 
+    def delete_files(self, file_paths: list[str]) -> None:
+        """Delete these stored files, then clear the local upload directory.
+
+        Unlike delete_all_files, this touches only objects Open WebUI recorded, so a shared
+        bucket or container keeps everything else.
+        """
+        failed = 0
+        for file_path in file_paths:
+            try:
+                self.delete_file(file_path)
+            except Exception as e:
+                failed += 1
+                log.warning('Failed to delete a stored file: %s', type(e).__name__)
+        LocalStorageProvider.delete_all_files()
+        if failed:
+            raise RuntimeError(f'Failed to delete {failed} of {len(file_paths)} stored files')
+
 
 class LocalStorageProvider(StorageProvider):
     @staticmethod
@@ -191,19 +208,44 @@ class S3StorageProvider(StorageProvider):
         # Always delete from local storage
         LocalStorageProvider.delete_file(file_path)
 
-    def delete_all_files(self) -> None:
-        """Handles deletion of all files from S3 storage."""
-        try:
-            response = self.s3_client.list_objects_v2(Bucket=self.bucket_name)
-            if 'Contents' in response:
-                for content in response['Contents']:
-                    # Skip objects that were not uploaded from open-webui in the first place
-                    if not content['Key'].startswith(self.key_prefix):
-                        continue
+    def _delete_keys(self, keys: list[str]) -> int:
+        """Delete keys in batches of 1,000 (the DeleteObjects limit); return how many failed."""
+        failed = 0
+        for start in range(0, len(keys), 1000):
+            batch = keys[start : start + 1000]
+            try:
+                response = self.s3_client.delete_objects(
+                    Bucket=self.bucket_name,
+                    Delete={'Objects': [{'Key': key} for key in batch], 'Quiet': True},
+                )
+                failed += len(response.get('Errors', []))
+            except ClientError as e:
+                failed += len(batch)
+                log.warning('Failed to delete S3 objects: %s', type(e).__name__)
+        return failed
 
-                    self.s3_client.delete_object(Bucket=self.bucket_name, Key=content['Key'])
+    def delete_files(self, file_paths: list[str]) -> None:
+        """Delete the recorded objects in batches, then clear the local upload directory."""
+        keys = [self._extract_s3_key(path) for path in file_paths if path.startswith('s3://')]
+        failed = self._delete_keys(keys)
+        LocalStorageProvider.delete_all_files()
+        if failed:
+            raise RuntimeError(f'Failed to delete {failed} of {len(keys)} S3 objects')
+
+    def delete_all_files(self) -> None:
+        """Delete every object under the key prefix, or the whole bucket when there is no prefix."""
+        # "app" must not match "app-old/...": list by the directory boundary.
+        prefix = self.key_prefix.strip('/')
+        prefix = f'{prefix}/' if prefix else ''
+        failed = 0
+        try:
+            paginator = self.s3_client.get_paginator('list_objects_v2')
+            for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
+                failed += self._delete_keys([content['Key'] for content in page.get('Contents', [])])
         except ClientError as e:
-            raise RuntimeError(f'Error deleting all files from S3: {e}')
+            raise RuntimeError(f'Error deleting all files from S3: {type(e).__name__}')
+        if failed:
+            raise RuntimeError(f'Failed to delete {failed} S3 objects')
 
         # Always delete from local storage
         LocalStorageProvider.delete_all_files()
