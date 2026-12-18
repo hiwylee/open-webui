@@ -74,13 +74,21 @@ def main():
         found = client.search(ops, [vector(0)], filter={'file_id': {'$in': ['even']}}, limit=10)
         assert sorted(found.ids[0]) == [f'{ops}-{i:05d}' for i in (0, 2, 4)]
         for bad in ({"x') OR ('1": 'y'}, {'a.b': 'c'}):
-            assert client.query(ops, bad) is None
-            try:
-                client.delete(ops, filter=bad)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError('Unsafe filter key accepted')
+            for call in (lambda: client.query(ops, bad), lambda: client.delete(ops, filter=bad)):
+                try:
+                    call()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('Unsafe filter key accepted')
+        # A database error is raised, not reported as an empty result.
+        try:
+            client.search(ops, [[1.0, 2.0]], limit=1)  # 2 dimensions against stored 8
+        except Exception as exc:
+            assert 'ORA-' in str(exc), exc
+        else:
+            raise AssertionError('Database error reported as a result')
+        assert client.query(ops, {'file_id': 'missing'}) is None
         assert len(client.get(ops).ids[0]) == 5
         assert client.has_collection(ops) and not client.has_collection(name('missing'))
         try:
@@ -90,7 +98,9 @@ def main():
         else:
             raise AssertionError('Duplicate ID accepted')
         assert len(client.get(ops).ids[0]) == 5
-        print('PASS upsert, empty ID list, ID and filter delete, $in search, unsafe keys, atomic insert')
+        print(
+            'PASS upsert, empty ID list, ID and filter delete, $in search, unsafe keys, raised DB errors, atomic insert'
+        )
 
         perf = collections[3]
         timings = {}

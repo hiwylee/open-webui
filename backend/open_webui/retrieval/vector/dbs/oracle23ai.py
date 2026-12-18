@@ -540,7 +540,7 @@ class Oracle23aiClient(VectorDBBase):
 
         except Exception as e:
             log.exception(f'Error during search: {e}')
-            return None
+            raise
 
     def query(self, collection_name: str, filter: Dict, limit: Optional[int] = None) -> Optional[GetResult]:
         """
@@ -552,7 +552,10 @@ class Oracle23aiClient(VectorDBBase):
             limit (Optional[int]): Maximum number of results to return. None returns every match.
 
         Returns:
-            Optional[GetResult]: Query results containing ids, documents, and metadata
+            Optional[GetResult]: Query results containing ids, documents, and metadata. None only when nothing matches.
+
+        Raises:
+            Exception: On database errors, so that callers can tell an outage from an empty result.
         """
         log.debug("Querying items from collection '%s' with filters.", collection_name)
 
@@ -576,7 +579,7 @@ class Oracle23aiClient(VectorDBBase):
 
         except Exception as e:
             log.exception(f'Error during query: {e}')
-            return None
+            raise
 
     def get(self, collection_name: str) -> Optional[GetResult]:
         """
@@ -586,7 +589,10 @@ class Oracle23aiClient(VectorDBBase):
             collection_name (str): Name of the collection to retrieve
 
         Returns:
-            Optional[GetResult]: Result containing ids, documents, and metadata
+            Optional[GetResult]: Result containing ids, documents, and metadata. None for an empty collection.
+
+        Raises:
+            Exception: On database errors, so that callers can tell an outage from an empty result.
         """
 
         try:
@@ -605,7 +611,7 @@ class Oracle23aiClient(VectorDBBase):
 
         except Exception as e:
             log.exception(f'Error during get: {e}')
-            return None
+            raise
 
     def delete(
         self,
