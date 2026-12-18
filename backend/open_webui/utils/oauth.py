@@ -360,7 +360,9 @@ async def merge_account_by_email(user, provider: str, sub: str, user_data: dict)
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
     merged = await Users.link_oauth_sub(user.id, provider, sub, email=user.email)
     if merged is None:
-        log.warning('OAuth account merge denied for provider %s: user %s changed or has another subject', provider, user.id)
+        log.warning(
+            'OAuth account merge denied for provider %s: user %s changed or has another subject', provider, user.id
+        )
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
     return merged
 
@@ -512,7 +514,9 @@ async def get_protected_resource_metadata(server_url: str) -> ProtectedResourceM
                                     log.debug('Discovered authorization servers: %s', servers)
                                     break
                     except Exception as e:
-                        log.debug('Failed to fetch resource metadata from %s: %s', resource_metadata_url, type(e).__name__)
+                        log.debug(
+                            'Failed to fetch resource metadata from %s: %s', resource_metadata_url, type(e).__name__
+                        )
                         continue
     except Exception as e:
         log.debug('MCP Protected Resource discovery failed: %s', type(e).__name__)
@@ -1015,9 +1019,14 @@ def mcp_registration(connection):
         except Exception:
             log.debug('Binding to the stored OAuth client as is')
     identity = [
-        connection.get('url'), connection.get('path'), connection.get('auth_type'), info.get('id'),
-        info.get('oauth_server_url'), (connection.get('config') or {}).get('oauth_server_url'),
-        client, info.get('oauth_client_id'),
+        connection.get('url'),
+        connection.get('path'),
+        connection.get('auth_type'),
+        info.get('id'),
+        info.get('oauth_server_url'),
+        (connection.get('config') or {}).get('oauth_server_url'),
+        client,
+        info.get('oauth_client_id'),
         get_connection_oauth_resource_parameter(connection),
         sorted(set((scope or '').split())),
     ]
@@ -1030,8 +1039,7 @@ async def authorized_mcp_connection(client_id, user, connections=None):
     if connections is None:
         connections = await Config.get('tool_server.connections', [])
     matches = [
-        c for c in connections or []
-        if c.get('type') == 'mcp' and f"mcp:{(c.get('info') or {}).get('id')}" == client_id
+        c for c in connections or [] if c.get('type') == 'mcp' and f'mcp:{(c.get("info") or {}).get("id")}' == client_id
     ]
     # A disabled copy must not block the active connection that shares its ID.
     matches = [c for c in matches if (c.get('config') or {}).get('enable')] or matches[:1]
@@ -1039,7 +1047,9 @@ async def authorized_mcp_connection(client_id, user, connections=None):
         raise HTTPException(404)
     connection = matches[0]
     if not (connection.get('config') or {}).get('enable') or connection.get('auth_type') not in (
-        'oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'
+        'oauth_2.1',
+        'oauth_2.1_static',
+        'oauth_2.1_cimd',
     ):
         raise HTTPException(404)
     if not user or not await has_connection_access(user, connection):
@@ -1254,13 +1264,13 @@ class OAuthClientManager(OAuthSessionRefresher):
                             'redirect uri',
                         )
                     ):
-                        log.warning(
-                            'OAuth client preflight detected invalid registration (HTTP %s)', resp.status
-                        )
+                        log.warning('OAuth client preflight detected invalid registration (HTTP %s)', resp.status)
 
                         return False
         except Exception as e:
-            log.debug('Skipping OAuth preflight network check for client %s: %s', client_info.client_id, type(e).__name__)
+            log.debug(
+                'Skipping OAuth preflight network check for client %s: %s', client_info.client_id, type(e).__name__
+            )
 
         return True
 
@@ -1892,8 +1902,13 @@ class OAuthManager(OAuthSessionRefresher):
             user = await self._apply_oauth_role(request, user, determined_role, provider, db=db)
         if (await get_oauth_runtime_config()).ENABLE_OAUTH_GROUP_MANAGEMENT:
             await self.update_user_groups(
-                request, user, user_data, await Config.get('user.permissions'),
-                provider=provider, token_claims=token_claims, db=db,
+                request,
+                user,
+                user_data,
+                await Config.get('user.permissions'),
+                provider=provider,
+                token_claims=token_claims,
+                db=db,
             )
         if user.role == determined_role:
             return user
@@ -2069,7 +2084,7 @@ class OAuthManager(OAuthSessionRefresher):
                         log.warning('Failed to fetch profile picture')
                         return None
         except Exception as e:
-            log.error(f"Error processing profile picture: {type(e).__name__}")
+            log.error(f'Error processing profile picture: {type(e).__name__}')
             return None
 
     async def handle_login(self, request, provider):

@@ -1,4 +1,5 @@
 """Run in an isolated OWUI_GROUPCHECK schema after upgrading to head."""
+
 import asyncio
 import uuid
 
@@ -7,12 +8,17 @@ from sqlalchemy import text
 
 async def check():
     async with get_async_db() as session:
-        if session.bind.dialect.name != 'oracle' or (await session.scalar(text('SELECT USER FROM dual'))) != 'OWUI_GROUPCHECK':
+        if (
+            session.bind.dialect.name != 'oracle'
+            or (await session.scalar(text('SELECT USER FROM dual'))) != 'OWUI_GROUPCHECK'
+        ):
             raise RuntimeError('Requires isolated OWUI_GROUPCHECK')
     uid = str(uuid.uuid4())
 
     async def create(suffix, parent=None):
-        return await Groups.insert_new_group(uid, GroupForm(name=uid + suffix, description='test', parent_group_id=parent))
+        return await Groups.insert_new_group(
+            uid, GroupForm(name=uid + suffix, description='test', parent_group_id=parent)
+        )
 
     a, b = await create('a'), await create('b')
     child, sibling = await create('1', a.id), await create('2', a.id)
@@ -88,8 +94,12 @@ if __name__ == '__main__':
     ):
         raise SystemExit('Requires isolated OWUI_GROUPCHECK on local Oracle Free.')
     os.environ.update(
-        DATABASE_HOST='', DATABASE_SCHEMA='', ORACLE_DB_USE_WALLET='false',
-        ENABLE_DB_MIGRATIONS='false', OFFLINE_MODE='true', DATABASE_TYPE=url.drivername,
+        DATABASE_HOST='',
+        DATABASE_SCHEMA='',
+        ORACLE_DB_USE_WALLET='false',
+        ENABLE_DB_MIGRATIONS='false',
+        OFFLINE_MODE='true',
+        DATABASE_TYPE=url.drivername,
     )
 
     from open_webui.internal.db import async_engine, get_async_db

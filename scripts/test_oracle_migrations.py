@@ -15,7 +15,7 @@ from sqlalchemy import create_engine, make_url
 
 BACKEND = Path(__file__).resolve().parents[1] / 'backend'
 INI = 'open_webui/alembic-oracle.ini'
-CRASH = '''
+CRASH = """
 import os
 from sqlalchemy import Engine, event
 
@@ -30,7 +30,7 @@ def crash(conn, cursor, statement, parameters, context, executemany):
         seen += 1
 
 import open_webui.config
-'''
+"""
 
 
 def main():
@@ -76,8 +76,14 @@ def main():
     insert = "INSERT INTO access_grant VALUES ('probe', 'a', 'b', 'c', 'd', 'e', 1)"
     with engine.begin() as conn:
         conn.exec_driver_sql(insert)
-    refused = subprocess.run([sys.executable, '-m', 'alembic', '-c', INI, 'upgrade', 'head'], cwd=BACKEND, env=env,
-                             capture_output=True, text=True, timeout=180)
+    refused = subprocess.run(
+        [sys.executable, '-m', 'alembic', '-c', INI, 'upgrade', 'head'],
+        cwd=BACKEND,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
     assert refused.returncode and 'is incompatible' in refused.stderr
     with engine.begin() as conn:
         assert conn.exec_driver_sql('SELECT count(*) FROM user_tables').scalar_one() == 37
@@ -91,8 +97,14 @@ def main():
     ):
         with engine.begin() as conn:
             conn.exec_driver_sql(f'ALTER TABLE access_grant {change}')
-        refused = subprocess.run([sys.executable, '-m', 'alembic', '-c', INI, 'upgrade', 'head'], cwd=BACKEND, env=env,
-                                 capture_output=True, text=True, timeout=180)
+        refused = subprocess.run(
+            [sys.executable, '-m', 'alembic', '-c', INI, 'upgrade', 'head'],
+            cwd=BACKEND,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
         assert refused.returncode and 'is incompatible' in refused.stderr
         with engine.begin() as conn:
             if undo is None:

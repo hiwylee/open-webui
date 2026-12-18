@@ -290,10 +290,9 @@ DB_VARS = {
 
 _oracle_database_type = (DATABASE_TYPE or '').lower().split('+')[0] == 'oracle'
 _oracle_database_url = DATABASE_URL.startswith(('oracle://', 'oracle+oracledb://'))
-ORACLE_METADATA_WALLET = (
-    (_oracle_database_type or _oracle_database_url)
-    and os.getenv('ORACLE_DB_USE_WALLET', '').lower() == 'true'
-)
+ORACLE_METADATA_WALLET = (_oracle_database_type or _oracle_database_url) and os.getenv(
+    'ORACLE_DB_USE_WALLET', ''
+).lower() == 'true'
 
 if _oracle_database_type and _explicit_database_url and not _oracle_database_url:
     raise ValueError('DATABASE_TYPE=oracle requires an Oracle DATABASE_URL')

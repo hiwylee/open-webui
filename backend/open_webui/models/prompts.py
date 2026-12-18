@@ -309,9 +309,9 @@ class PromptsTable:
         if dialect_name == 'oracle':
             # JSON_TABLE reads a bare scalar as one row, like a one-element list.
             if not tag:
-                return text("(\"prompt\".tags IS NULL OR NOT JSON_EXISTS(\"prompt\".tags, '$[0]?(@ != null)'))")
+                return text('("prompt".tags IS NULL OR NOT JSON_EXISTS("prompt".tags, \'$[0]?(@ != null)\'))')
             return text(
-                "EXISTS (SELECT 1 FROM JSON_TABLE(\"prompt\".tags, '$[*]' COLUMNS "
+                'EXISTS (SELECT 1 FROM JSON_TABLE("prompt".tags, \'$[*]\' COLUMNS '
                 "(name VARCHAR2(4000) PATH '$')) t WHERE LOWER(t.name) = :tag_val)"
             ).bindparams(bindparam('tag_val', tag.lower(), unique=True))
         if not tag:

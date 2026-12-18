@@ -5,7 +5,14 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query
-from open_webui.internal.db import get_async_session, json_path_text, recursive_union, strip_nul_from_json, table_sql, text_sort_key
+from open_webui.internal.db import (
+    get_async_session,
+    json_path_text,
+    recursive_union,
+    strip_nul_from_json,
+    table_sql,
+    text_sort_key,
+)
 from open_webui.models.access_grants import AccessGrant, AccessGrants, team_principal
 from open_webui.models.channels import ChannelMember, Channels
 from open_webui.models.chat_messages import ChatMessage
@@ -92,7 +99,9 @@ def title_rank(title, query: str):
     if not query:
         return literal(3)
     # Queries are at most 500 characters, so the bounded Oracle sort key compares exactly.
-    return case((func.lower(text_sort_key(title)) == query.lower(), 0), (title.ilike(pattern(query), escape='\\'), 1), else_=3)
+    return case(
+        (func.lower(text_sort_key(title)) == query.lower(), 0), (title.ilike(pattern(query), escape='\\'), 1), else_=3
+    )
 
 
 def message_match_sql(table: str, dialect: str, key: str):
@@ -111,7 +120,7 @@ def message_match_sql(table: str, dialect: str, key: str):
             )
         sources = ' OR '.join(
             f"EXISTS (SELECT 1 FROM JSON_TABLE({table}.chat, '{path}' COLUMNS "
-            f"(content CLOB PATH '$.content?(@.type() == \"string\")')) m "
+            f'(content CLOB PATH \'$.content?(@.type() == "string")\')) m '
             f"WHERE LOWER(m.content) LIKE :{key} ESCAPE '\\')"
             for path in ('$.history.messages.*', '$.messages[*]')
         )

@@ -22,9 +22,16 @@ if __name__ == '__main__':
         raise SystemExit('Use a disposable local OWUI_TEST* schema or database.')
     workdir = tempfile.TemporaryDirectory()
     os.environ.update(
-        DATA_DIR=workdir.name, STATIC_DIR=os.path.join(workdir.name, 'static'), DATABASE_HOST='',
-        DATABASE_SCHEMA='', DATABASE_TYPE=url.drivername, DATABASE_MIGRATION_URL=os.environ['DATABASE_URL'], ORACLE_DB_USE_WALLET='false', VECTOR_DB='chroma',
-        ENABLE_DB_MIGRATIONS='true' if url.get_backend_name() != 'oracle' else 'false', OFFLINE_MODE='true',
+        DATA_DIR=workdir.name,
+        STATIC_DIR=os.path.join(workdir.name, 'static'),
+        DATABASE_HOST='',
+        DATABASE_SCHEMA='',
+        DATABASE_TYPE=url.drivername,
+        DATABASE_MIGRATION_URL=os.environ['DATABASE_URL'],
+        ORACLE_DB_USE_WALLET='false',
+        VECTOR_DB='chroma',
+        ENABLE_DB_MIGRATIONS='true' if url.get_backend_name() != 'oracle' else 'false',
+        OFFLINE_MODE='true',
     )
 
     import open_webui.main as main
@@ -84,7 +91,9 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
 
     async def user(self, prefix, **values):
         uid = f'{prefix}-{self.key}'
-        fields = dict(id=uid, name=prefix, role='user', email=f'{uid}@example.invalid', last_active_at=self.now, **self.times)
+        fields = dict(
+            id=uid, name=prefix, role='user', email=f'{uid}@example.invalid', last_active_at=self.now, **self.times
+        )
         await self.add(User(**{**fields, **values}))
         return await Users.get_user_by_id(uid)
 
@@ -99,18 +108,27 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
         async def rows(user_id):
             async with get_async_db() as db:
                 counts = []
-                for model, column in ((User, User.id), (Auth, Auth.id), (GroupMember, GroupMember.user_id),
-                                      (TeamMember, TeamMember.user_id), (Chat, Chat.user_id)):
+                for model, column in (
+                    (User, User.id),
+                    (Auth, Auth.id),
+                    (GroupMember, GroupMember.user_id),
+                    (TeamMember, TeamMember.user_id),
+                    (Chat, Chat.user_id),
+                ):
                     counts.append(len((await db.execute(select(model).where(column == user_id))).all()))
                 return counts
 
         group, team = uuid4().hex, uuid4().hex
-        await self.add(Group(id=group, user_id=self.bob.id, name='g', description='', **self.times),
-                       Team(id=team, user_id=self.bob.id, name='t', **self.times))
+        await self.add(
+            Group(id=group, user_id=self.bob.id, name='g', description='', **self.times),
+            Team(id=team, user_id=self.bob.id, name='t', **self.times),
+        )
         for user in (self.alice, self.bob):
-            await self.add(Auth(id=user.id, email=user.email, password='x'),
-                           GroupMember(id=uuid4().hex, group_id=group, user_id=user.id, **self.times),
-                           TeamMember(id=uuid4().hex, team_id=team, user_id=user.id, role='owner', **self.times))
+            await self.add(
+                Auth(id=user.id, email=user.email, password='x'),
+                GroupMember(id=uuid4().hex, group_id=group, user_id=user.id, **self.times),
+                TeamMember(id=uuid4().hex, team_id=team, user_id=user.id, role='owner', **self.times),
+            )
         await self.chat()
 
         # A failure partway leaves everything in place, including group and team membership.
@@ -128,19 +146,36 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
 
         file_ids = [uuid4().hex for _ in range(2)]
         knowledge = uuid4().hex
-        await self.add(*(File(id=id, user_id=self.alice.id, filename='a.txt', path=f's3://bucket/app/{id}_a.txt',
-                              data={}, meta={}, **self.times) for id in file_ids),
-                       Knowledge(id=knowledge, user_id=self.alice.id, name='k', description='', **self.times))
-        await self.add(KnowledgeFile(id=uuid4().hex, knowledge_id=knowledge, file_id=file_ids[0],
-                                     user_id=self.alice.id, **self.times))
+        await self.add(
+            *(
+                File(
+                    id=id,
+                    user_id=self.alice.id,
+                    filename='a.txt',
+                    path=f's3://bucket/app/{id}_a.txt',
+                    data={},
+                    meta={},
+                    **self.times,
+                )
+                for id in file_ids
+            ),
+            Knowledge(id=knowledge, user_id=self.alice.id, name='k', description='', **self.times),
+        )
+        await self.add(
+            KnowledgeFile(
+                id=uuid4().hex, knowledge_id=knowledge, file_id=file_ids[0], user_id=self.alice.id, **self.times
+            )
+        )
         async with get_async_db() as db:
             expected = set((await db.scalars(select(File.path))).all())
 
         storage, vectors = mock.Mock(), mock.AsyncMock()
         vectors.has_collection.return_value = True
-        with mock.patch.object(files_router, 'Storage', storage), \
-                mock.patch.object(files_router, 'ASYNC_VECTOR_DB_CLIENT', vectors), \
-                mock.patch.object(files_router, 'publish_event', mock.AsyncMock()):
+        with (
+            mock.patch.object(files_router, 'Storage', storage),
+            mock.patch.object(files_router, 'ASYNC_VECTOR_DB_CLIENT', vectors),
+            mock.patch.object(files_router, 'publish_event', mock.AsyncMock()),
+        ):
             async with get_async_db() as db:
                 await files_router.delete_all_files(SimpleNamespace(), user=self.alice, db=db)
 
@@ -162,7 +197,9 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
             self.assertIn(channel.id, [c.id for c in listed])
         message = await Messages.insert_new_message(MessageForm(content=''), channel.id, self.alice.id)
         self.assertEqual((await Messages.get_message_by_id(message.id)).content, '')
-        app = dict(channel_id=channel.id, user_id=None, app_id=self.key, is_active=True, joined_at=self.now, **self.times)
+        app = dict(
+            channel_id=channel.id, user_id=None, app_id=self.key, is_active=True, joined_at=self.now, **self.times
+        )
         await self.add(ChannelMember(id=uuid4().hex, **app))
         with self.assertRaises(IntegrityError):
             await self.add(ChannelMember(id=uuid4().hex, **app))
@@ -187,10 +224,9 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*(OAuthSessions.replace_session(self.alice.id, 'mcp:x', token) for token in tokens))
         previous = await OAuthSessions.get_session_ids(self.alice.id, 'mcp:x')
         self.assertEqual(len(previous), 1)
-        saved = await asyncio.gather(*(
-            OAuthSessions.replace_session(self.alice.id, 'mcp:x', token, expected_ids=previous)
-            for token in tokens
-        ))
+        saved = await asyncio.gather(
+            *(OAuthSessions.replace_session(self.alice.id, 'mcp:x', token, expected_ids=previous) for token in tokens)
+        )
         self.assertEqual(sum(session_id is not None for session_id in saved), 1)
 
     async def test_email_case(self):
@@ -214,13 +250,17 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
 
     async def chat(self, **values):
         id = uuid4().hex
-        fields = dict(id=id, user_id=self.alice.id, title='Plan', chat={}, meta={}, archived=False, pinned=False, **self.times)
+        fields = dict(
+            id=id, user_id=self.alice.id, title='Plan', chat={}, meta={}, archived=False, pinned=False, **self.times
+        )
         await self.add(Chat(**{**fields, **values}))
         return id
 
     async def message(self, chat_id, role='assistant', **values):
         id = uuid4().hex
-        fields = dict(id=id, chat_id=chat_id, user_id=self.alice.id, role=role, content='hello', done=True, **self.times)
+        fields = dict(
+            id=id, chat_id=chat_id, user_id=self.alice.id, role=role, content='hello', done=True, **self.times
+        )
         await self.add(ChatMessage(**{**fields, **values}))
         return id
 
@@ -233,13 +273,32 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
         child, note = uuid4().hex, uuid4().hex
         await self.add(
             Folder(id=child, user_id=self.bob.id, name='child', parent_id=folder, **self.times),
-            AccessGrant(id=uuid4().hex, resource_type='folder', resource_id=folder, principal_type='user',
-                        principal_id=self.alice.id, permission='read', created_at=self.now),
-            Note(id=note, user_id=self.bob.id, title='Note', folder_id=child,
-                 data={'content': {'md': LONG + marker}}, meta={'properties': {'it\'s': {'type': 'list', 'value': ['red']}}},
-                 **self.times),
-            Canvas(id=note, user_id=self.bob.id, title='Canvas', folder_id=child,
-                   data={'search_text': LONG + marker}, **self.times),
+            AccessGrant(
+                id=uuid4().hex,
+                resource_type='folder',
+                resource_id=folder,
+                principal_type='user',
+                principal_id=self.alice.id,
+                permission='read',
+                created_at=self.now,
+            ),
+            Note(
+                id=note,
+                user_id=self.bob.id,
+                title='Note',
+                folder_id=child,
+                data={'content': {'md': LONG + marker}},
+                meta={'properties': {"it's": {'type': 'list', 'value': ['red']}}},
+                **self.times,
+            ),
+            Canvas(
+                id=note,
+                user_id=self.bob.id,
+                title='Canvas',
+                folder_id=child,
+                data={'search_text': LONG + marker},
+                **self.times,
+            ),
         )
         found = await Chats.get_chats_by_user_id_and_search_text(self.alice.id, marker)
         self.assertEqual([c.id for c in found], [chat])
@@ -255,7 +314,13 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
             notes = await Notes.search_notes(self.alice.id, {'query': query, **access})
             self.assertEqual([n.id for n in notes.items], [note], query)
         for order in ('asc', 'desc'):
-            filter = {'query': marker, 'user_id': self.alice.id, 'group_ids': [], 'order_by': 'name', 'direction': order}
+            filter = {
+                'query': marker,
+                'user_id': self.alice.id,
+                'group_ids': [],
+                'order_by': 'name',
+                'direction': order,
+            }
             self.assertEqual([c.id for c in (await Canvases.search_canvases(self.alice.id, filter)).items], [note])
 
     async def test_participants(self):
@@ -273,7 +338,9 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
             {'type': 'function_call_output', 'call_id': 'c2', 'output': [{'text': LONG}], 'status': 'completed'},
         ]
         await self.message(chat, 'user')
-        answer = await self.message(chat, model_id='m' + self.key, usage={'input_tokens': 7, 'completion_tokens': 5}, output=output)
+        answer = await self.message(
+            chat, model_id='m' + self.key, usage={'input_tokens': 7, 'completion_tokens': 5}, output=output
+        )
         summary = await ChatMessages.get_user_usage_summary(self.alice.id)
         usage = (await ChatMessages.get_token_usage_by_model())['m' + self.key]
         self.assertEqual((usage['input_tokens'], usage['output_tokens'], usage['message_count']), (7, 5, 1))
@@ -298,9 +365,18 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
         for suffix, tags in (('tagged', [{'name': tag}]), ('plain', [])):
             id = suffix + self.key
             await self.add(
-                Model(id=id, base_model_id='base', name=id, params={}, is_active=True,
-                      meta={'tags': tags, 'profile_image_url': image, 'description': LONG}, **base),
-                Prompt(id=id, command=id, name=id, content='text', tags=[t['name'] for t in tags], is_active=True, **base),
+                Model(
+                    id=id,
+                    base_model_id='base',
+                    name=id,
+                    params={},
+                    is_active=True,
+                    meta={'tags': tags, 'profile_image_url': image, 'description': LONG},
+                    **base,
+                ),
+                Prompt(
+                    id=id, command=id, name=id, content='text', tags=[t['name'] for t in tags], is_active=True, **base
+                ),
                 Skill(id=id, name=id, content='text', data={}, meta={'note': LONG + tag}, is_active=True, **base),
             )
         for search, kind in ((Models.search_models, 'Model'), (Prompts.search_prompts, 'Prompt')):
@@ -308,14 +384,18 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
                 found = await search(self.alice.id, {'tags': tags, 'query': self.key})
                 self.assertEqual([item.id for item in found.items], [expected + self.key], kind)
         self.assertEqual((await Skills.search_skills(self.alice.id, {'query': tag})).total, 2)
-        owners = await Models.get_model_owner_ids_by_file_id(file, self.alice.id, include_background=True, include_profile_image=True)
+        owners = await Models.get_model_owner_ids_by_file_id(
+            file, self.alice.id, include_background=True, include_profile_image=True
+        )
         self.assertEqual(len(owners), 2)
         self.assertEqual(await Tools.get_tool_owner_ids_by_file_id(file), {})
         self.assertEqual(await Notes.get_note_ids_by_file_id(file, self.alice.id), [])
 
     async def test_file_error(self):
         id = uuid4().hex
-        await self.add(File(id=id, user_id=self.alice.id, filename='a', data={'status': 'failed', 'error': LONG}, **self.times))
+        await self.add(
+            File(id=id, user_id=self.alice.id, filename='a', data={'status': 'failed', 'error': LONG}, **self.times)
+        )
         self.assertEqual(await Files.get_file_status_by_id(id), {'status': 'failed', 'error': LONG})
 
     async def test_memory(self):
@@ -343,13 +423,23 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
                 db, self.alice, SimpleNamespace(user_id=self.alice.id), 'note', note, None, None, 10, anchored=True
             )
             self.assertEqual(len(listed['items']), 1)
-        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=None)), headers={}, client=None,
-                                  state=SimpleNamespace())
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(redis=None)), headers={}, client=None, state=SimpleNamespace()
+        )
         async with get_async_db() as db:
             self.assertTrue(await comments.remove(request, plain, str(self.now), self.alice, db))
         item = uuid4().hex
-        await self.add(Notification(id=item, user_id=self.alice.id, event_type='system.announcement', event_key=item,
-                                    actor_type='system', data={'message': 'hi'}, **self.times))
+        await self.add(
+            Notification(
+                id=item,
+                user_id=self.alice.id,
+                event_type='system.announcement',
+                event_key=item,
+                actor_type='system',
+                data={'message': 'hi'},
+                **self.times,
+            )
+        )
         async with get_async_db() as db:
             page = await notifications.open_inbox(self.alice, db)
             self.assertEqual(page['acknowledged_count'], 1)
@@ -358,8 +448,16 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
 
     async def test_automation_search(self):
         id = uuid4().hex
-        await self.add(Automation(id=id, user_id=self.alice.id, name='daily', data={'prompt': LONG + self.key},
-                                  is_active=False, **self.times))
+        await self.add(
+            Automation(
+                id=id,
+                user_id=self.alice.id,
+                name='daily',
+                data={'prompt': LONG + self.key},
+                is_active=False,
+                **self.times,
+            )
+        )
         found = await Automations.search_automations(self.alice.id, query=self.key)
         self.assertIn(id, str(found))
 
@@ -371,10 +469,22 @@ class Dialects(unittest.IsolatedAsyncioTestCase):
             ids = [uuid4().hex for _ in range(8)]
             for id in ids:
                 await self.add(
-                    Automation(id=id, user_id=self.alice.id, name='job', data=data, is_active=True, next_run_at=due - 1,
-                               **self.times),
-                    Calendar(id=id, user_id=self.alice.id, name='cal', data={'source': {'url': 'https://x' + LONG}},
-                             **self.times),
+                    Automation(
+                        id=id,
+                        user_id=self.alice.id,
+                        name='job',
+                        data=data,
+                        is_active=True,
+                        next_run_at=due - 1,
+                        **self.times,
+                    ),
+                    Calendar(
+                        id=id,
+                        user_id=self.alice.id,
+                        name='cal',
+                        data={'source': {'url': 'https://x' + LONG}},
+                        **self.times,
+                    ),
                 )
                 await self.chat(id=id, timer_at=due - 1, meta={'status': 'pending'})
             for claim, key in (

@@ -12,7 +12,13 @@ async def check_team_move():
     """Run only inside an isolated test database with migrations applied."""
     from open_webui.internal.db import get_async_db
     from open_webui.models.teams import (
-        Team, TeamForm, TeamMember, TeamMembershipError, Teams, User, active_owners,
+        Team,
+        TeamForm,
+        TeamMember,
+        TeamMembershipError,
+        Teams,
+        User,
+        active_owners,
     )
 
     parent, child, uid = (uuid4().hex for _ in range(3))
@@ -45,12 +51,21 @@ async def check_team_move():
 
 async def main():
     url = make_url(os.environ['DATABASE_URL'])
-    if (url.drivername != 'oracle+oracledb' or url.host != '127.0.0.1'
-            or not (url.username or '').upper().startswith('OWUI_TEST_')
-            or url.query != {'service_name': 'FREEPDB1'}):
+    if (
+        url.drivername != 'oracle+oracledb'
+        or url.host != '127.0.0.1'
+        or not (url.username or '').upper().startswith('OWUI_TEST_')
+        or url.query != {'service_name': 'FREEPDB1'}
+    ):
         raise SystemExit('Use a local OWUI_TEST_* schema in FREEPDB1')
-    os.environ.update(DATABASE_TYPE='oracle+oracledb', DATABASE_HOST='', DATABASE_SCHEMA='',
-                      ORACLE_DB_USE_WALLET='false', ENABLE_DB_MIGRATIONS='false', VECTOR_DB='chroma')
+    os.environ.update(
+        DATABASE_TYPE='oracle+oracledb',
+        DATABASE_HOST='',
+        DATABASE_SCHEMA='',
+        ORACLE_DB_USE_WALLET='false',
+        ENABLE_DB_MIGRATIONS='false',
+        VECTOR_DB='chroma',
+    )
     from open_webui.internal.db import get_async_db, text_equals, text_sort_key
     from open_webui.models.channels import ChannelWebhook
     from open_webui.models.chats import Chat, Chats
@@ -65,9 +80,13 @@ async def main():
     token = 'x' * 5000
     times = dict(created_at=1, updated_at=1)
     async with get_async_db() as db:
-        identity = (await db.execute(text(
-            "SELECT USER, SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), SYS_CONTEXT('USERENV','CON_NAME') FROM dual"
-        ))).one()
+        identity = (
+            await db.execute(
+                text(
+                    "SELECT USER, SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), SYS_CONTEXT('USERENV','CON_NAME') FROM dual"
+                )
+            )
+        ).one()
         if tuple(identity) != (url.username.upper(), url.username.upper(), 'FREEPDB1'):
             raise RuntimeError('Unexpected test target')
         print((await db.execute(text('SELECT banner FROM v$version'))).scalar())
@@ -81,9 +100,20 @@ async def main():
             title = 'Alpha' if uid == ids[1] else 'zulu'
             for archived in (False, True):
                 db.add(Chat(id=uid + str(archived), user_id=key, title=title, archived=archived, meta={}, **times))
-            db.add(Task(id=uid, folder_id=key, number=ids.index(uid), user_id=uid, title=title,
-                        due_date='2026-01-01' if uid == ids[1] else None,
-                        status='open', priority='urgent' if uid == ids[1] else 'low', status_at=1, **times))
+            db.add(
+                Task(
+                    id=uid,
+                    folder_id=key,
+                    number=ids.index(uid),
+                    user_id=uid,
+                    title=title,
+                    due_date='2026-01-01' if uid == ids[1] else None,
+                    status='open',
+                    priority='urgent' if uid == ids[1] else 'low',
+                    status_at=1,
+                    **times,
+                )
+            )
             db.add(Note(id=uid, title='한' * 2000 + uid))
         await db.commit()
 
@@ -142,8 +172,9 @@ async def main():
     await Config.upsert({'user.permissions': {'chat': {'keep': True}}, 'user.permissions.chat.edit': False})
     await Config.repair_config_rows()
     assert await Config.get('user.permissions') == {'chat': {'keep': True, 'edit': False}}
-    results = await asyncio.gather(Teams.remove_members(key, [ids[0]]),
-                                   Teams.set_member_role(key, [ids[1]], 'member'), return_exceptions=True)
+    results = await asyncio.gather(
+        Teams.remove_members(key, [ids[0]]), Teams.set_member_role(key, [ids[1]], 'member'), return_exceptions=True
+    )
     for result in results:
         if isinstance(result, BaseException) and not isinstance(result, TeamMembershipError):
             raise result

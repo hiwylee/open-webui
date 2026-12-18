@@ -20,7 +20,9 @@ async def main():
         async with AsyncSessionLocal() as db:
             ids = await insert_notifications(
                 recipients={i: 'system.announcement' for i in targets},
-                event_key=event, data={'message': '메시지'}, db=db,
+                event_key=event,
+                data={'message': '메시지'},
+                db=db,
             )
             if commit:
                 await db.commit()
@@ -29,8 +31,14 @@ async def main():
     try:
         async with AsyncSessionLocal() as db:
             for uid in users:
-                db.add(User(id=uid, name='probe', role='pending' if uid == pending else 'user',
-                            archived_at=1 if uid == archived else None))
+                db.add(
+                    User(
+                        id=uid,
+                        name='probe',
+                        role='pending' if uid == pending else 'user',
+                        archived_at=1 if uid == archived else None,
+                    )
+                )
             await db.commit()
         pins = await asyncio.gather(*(Pins.insert_pin(owner, 'note', resource) for _ in range(2)))
         assert sorted(pins) == [False, True]
@@ -42,9 +50,12 @@ async def main():
                 assert await db.scalar(select(func.count()).select_from(model).where(model.user_id == owner)) == 1
             pin_id = await db.scalar(select(ResourcePin.id).where(ResourcePin.user_id == owner))
             try:
-                await insert_unique(db, ResourcePin, ['user_id', 'resource_type', 'resource_id'], [
-                    dict(id=pin_id, user_id=other, resource_type='note', resource_id=resource, created_at=1)
-                ])
+                await insert_unique(
+                    db,
+                    ResourcePin,
+                    ['user_id', 'resource_type', 'resource_id'],
+                    [dict(id=pin_id, user_id=other, resource_type='note', resource_id=resource, created_at=1)],
+                )
             except IntegrityError as exc:
                 assert 'ORA-00001' in str(exc.orig)
                 await db.rollback()
@@ -67,9 +78,7 @@ async def main():
                 assert await send([owner], event) == {owner}
                 assert await send([owner], event) == set()
                 async with AsyncSessionLocal() as db:
-                    saved = await db.scalar(
-                        select(Notification.event_key).filter_by(user_id=owner, event_key=event)
-                    )
+                    saved = await db.scalar(select(Notification.event_key).filter_by(user_id=owner, event_key=event))
                     assert saved == event
             try:
                 await send([owner], char * 513)
@@ -100,8 +109,12 @@ if __name__ == '__main__':
     ):
         raise SystemExit('Requires isolated OWUI_INSERTCHECK on local Oracle Free.')
     os.environ.update(
-        DATABASE_HOST='', DATABASE_SCHEMA='', ORACLE_DB_USE_WALLET='false',
-        ENABLE_DB_MIGRATIONS='false', OFFLINE_MODE='true', DATABASE_TYPE=url.drivername,
+        DATABASE_HOST='',
+        DATABASE_SCHEMA='',
+        ORACLE_DB_USE_WALLET='false',
+        ENABLE_DB_MIGRATIONS='false',
+        OFFLINE_MODE='true',
+        DATABASE_TYPE=url.drivername,
     )
 
     from open_webui.internal.db import AsyncSessionLocal, async_engine

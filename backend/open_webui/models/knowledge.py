@@ -629,7 +629,9 @@ class KnowledgeTable:
                     is_asc = direction == 'asc'
 
                     if order_by == 'name':
-                        primary_sort = text_sort_key(File.filename).asc() if is_asc else text_sort_key(File.filename).desc()
+                        primary_sort = (
+                            text_sort_key(File.filename).asc() if is_asc else text_sort_key(File.filename).desc()
+                        )
                     elif order_by == 'created_at':
                         primary_sort = File.created_at.asc() if is_asc else File.created_at.desc()
                     elif order_by == 'updated_at':

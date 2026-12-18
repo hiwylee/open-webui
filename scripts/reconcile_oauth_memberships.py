@@ -20,7 +20,8 @@ async def reconcile(plan=None, *, apply=False):
             writer.writerow(FIELDS)
             rows = await db.execute(
                 select(GroupMember.id, GroupMember.group_id, GroupMember.user_id)
-                .where(GroupMember.oauth_provider.is_(None)).order_by(GroupMember.id)
+                .where(GroupMember.oauth_provider.is_(None))
+                .order_by(GroupMember.id)
             )
             for row in rows:
                 writer.writerow((*row, ''))
@@ -29,13 +30,23 @@ async def reconcile(plan=None, *, apply=False):
         seen = set()
         for item in plan:
             member_id, group_id, user_id, provider = (item[field] for field in FIELDS)
-            if (not provider or not provider.strip() or provider != provider.strip()
-                    or len(provider) > 255 or member_id in seen or None in item):
+            if (
+                not provider
+                or not provider.strip()
+                or provider != provider.strip()
+                or len(provider) > 255
+                or member_id in seen
+                or None in item
+            ):
                 raise ValueError('Check the provider and duplicate membership IDs in the reviewed CSV')
             seen.add(member_id)
             grant = await db.get(GroupMember, member_id)
-            if (grant is None or grant.group_id != group_id or grant.user_id != user_id
-                    or grant.oauth_provider is not None):
+            if (
+                grant is None
+                or grant.group_id != group_id
+                or grant.user_id != user_id
+                or grant.oauth_provider is not None
+            ):
                 raise ValueError('Membership changed or already attributed. Review a fresh inventory.')
             if apply:
                 grant.set_grants(grant.provider_grants() | {provider}, manual=False)

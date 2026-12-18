@@ -67,9 +67,7 @@ def upgrade():
             '(CASE WHEN app_id IS NOT NULL THEN channel_id END, app_id)'
         )
 
-    required = set(
-        map(tuple, rows("SELECT table_name, column_name FROM user_tab_columns WHERE nullable = 'N'"))
-    )
+    required = set(map(tuple, rows("SELECT table_name, column_name FROM user_tab_columns WHERE nullable = 'N'")))
     for table, column in EMPTY_TEXT:
         if (table, column) in required:
             rows(f'ALTER TABLE "{table}" MODIFY ("{column}" NULL)')

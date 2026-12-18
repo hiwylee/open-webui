@@ -61,9 +61,7 @@ def _check_same_database(connection):
 
 
 def _check_owner(connection):
-    user, owner = connection.exec_driver_sql(
-        "SELECT USER, SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual"
-    ).one()
+    user, owner = connection.exec_driver_sql("SELECT USER, SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual").one()
     if user != owner or user in {'SYS', 'SYSTEM', 'ADMIN'}:
         raise RuntimeError('Oracle migrations require a dedicated schema owner')
     if DATABASE_SCHEMA:

@@ -217,8 +217,11 @@ def resolve_group_default_models(groups):
 def ancestor_groups(group_ids):
     """Identifier-only recursion: UNION also terminates on externally introduced cycles."""
     chain = select(Group.id.label('group_id')).where(Group.id.in_(group_ids)).cte(recursive=True)
-    return recursive_union(chain,
-        select(Group.parent_group_id).join(chain, Group.id == chain.c.group_id).where(Group.parent_group_id.isnot(None))
+    return recursive_union(
+        chain,
+        select(Group.parent_group_id)
+        .join(chain, Group.id == chain.c.group_id)
+        .where(Group.parent_group_id.isnot(None)),
     )
 
 
@@ -226,7 +229,9 @@ def descendant_groups(group_ids):
     chain = (
         select(Group.id.label('root_id'), Group.id.label('group_id')).where(Group.id.in_(group_ids)).cte(recursive=True)
     )
-    return recursive_union(chain, select(chain.c.root_id, Group.id).join(chain, Group.parent_group_id == chain.c.group_id))
+    return recursive_union(
+        chain, select(chain.c.root_id, Group.id).join(chain, Group.parent_group_id == chain.c.group_id)
+    )
 
 
 def user_group_memberships(user_ids, include_inherited=False):
@@ -234,10 +239,11 @@ def user_group_memberships(user_ids, include_inherited=False):
     if not include_inherited:
         return direct.subquery()
     chain = direct.cte(recursive=True)
-    return recursive_union(chain,
+    return recursive_union(
+        chain,
         select(chain.c.user_id, Group.parent_group_id)
         .join(Group, Group.id == chain.c.group_id)
-        .where(Group.parent_group_id.isnot(None))
+        .where(Group.parent_group_id.isnot(None)),
     )
 
 
@@ -796,8 +802,16 @@ class GroupTable:
             for gid in changes:
                 grant = grants[gid]
                 if grant is None:
-                    session.add(GroupMember(id=str(uuid.uuid4()), group_id=gid, user_id=user_id,
-                                            oauth_provider=provider, created_at=now, updated_at=now))
+                    session.add(
+                        GroupMember(
+                            id=str(uuid.uuid4()),
+                            group_id=gid,
+                            user_id=user_id,
+                            oauth_provider=provider,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
                     added.add(gid)
                     continue
                 providers = grant.provider_grants()
@@ -828,7 +842,8 @@ class GroupTable:
             if not user_ids:
                 return GroupModel.model_validate(group)
             previous = {
-                grant.user_id: grant for grant in await session.scalars(
+                grant.user_id: grant
+                for grant in await session.scalars(
                     select(GroupMember).where(GroupMember.group_id == id, GroupMember.user_id.in_(user_ids))
                 )
             }

@@ -1,4 +1,5 @@
 """Offline diagnostics tests. Run with the backend on PYTHONPATH and no startup migrations."""
+
 import os
 import subprocess
 import tempfile
@@ -9,9 +10,15 @@ from unittest.mock import AsyncMock, Mock, patch
 if __name__ == '__main__':
     workdir = tempfile.TemporaryDirectory()
     os.environ.update(
-        STATIC_DIR=os.path.join(workdir.name, 'static'), DATA_DIR=workdir.name,
-        ENABLE_DB_MIGRATIONS='false', OFFLINE_MODE='true', DATABASE_HOST='', DATABASE_SCHEMA='',
-        DATABASE_TYPE='sqlite', DATABASE_URL=f'sqlite:///{workdir.name}/probe.db', VECTOR_DB='chroma',
+        STATIC_DIR=os.path.join(workdir.name, 'static'),
+        DATA_DIR=workdir.name,
+        ENABLE_DB_MIGRATIONS='false',
+        OFFLINE_MODE='true',
+        DATABASE_HOST='',
+        DATABASE_SCHEMA='',
+        DATABASE_TYPE='sqlite',
+        DATABASE_URL=f'sqlite:///{workdir.name}/probe.db',
+        VECTOR_DB='chroma',
     )
 
     from fastapi import HTTPException
@@ -28,15 +35,24 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         self.tools = AsyncMock(return_value=[])
         self.sandbox = AsyncMock(return_value=None)
         self.install = Mock()
-        self.enterContext(patch.multiple(
-            plugin, ENABLE_FUNCTIONS=True, ENABLE_TOOLS=True,
-            Functions=SimpleNamespace(get_functions=self.functions), Tools=SimpleNamespace(get_tools=self.tools),
-            get_tool_sandbox_engine=self.sandbox, install_frontmatter_requirements=self.install,
-        ))
+        self.enterContext(
+            patch.multiple(
+                plugin,
+                ENABLE_FUNCTIONS=True,
+                ENABLE_TOOLS=True,
+                Functions=SimpleNamespace(get_functions=self.functions),
+                Tools=SimpleNamespace(get_tools=self.tools),
+                get_tool_sandbox_engine=self.sandbox,
+                install_frontmatter_requirements=self.install,
+            )
+        )
 
     async def test_queries(self):
-        for source, expected in [(self.functions, 'querying active functions'), (self.tools, 'querying active tools'),
-                                 (self.sandbox, 'checking tool sandbox')]:
+        for source, expected in [
+            (self.functions, 'querying active functions'),
+            (self.tools, 'querying active tools'),
+            (self.sandbox, 'checking tool sandbox'),
+        ]:
             source.side_effect = RuntimeError(MARKER)
             with self.assertLogs(plugin.log, 'ERROR') as logs:
                 await plugin.install_tool_and_function_dependencies()
@@ -60,17 +76,30 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(MARKER, str(logs.output))
 
     async def test_oauth_failure(self):
-        conn = {'type': 'mcp', 'config': {'enable': True}, 'auth_type': 'oauth_2.1', 'info': {'id': 'probe'}, 'url': 'https://example.invalid'}
-        config = SimpleNamespace(get=AsyncMock(return_value=[conn]), replace_if_unchanged=AsyncMock(side_effect=ValueError(MARKER)))
+        conn = {
+            'type': 'mcp',
+            'config': {'enable': True},
+            'auth_type': 'oauth_2.1',
+            'info': {'id': 'probe'},
+            'url': 'https://example.invalid',
+        }
+        config = SimpleNamespace(
+            get=AsyncMock(return_value=[conn]), replace_if_unchanged=AsyncMock(side_effect=ValueError(MARKER))
+        )
         manager = AsyncMock()
         manager.get_client_pair.return_value = (Mock(), Mock())
         manager._preflight_authorization_url.return_value = False
         info = Mock()
         info.model_dump.return_value = {'client_secret': MARKER}
         registration = AsyncMock(return_value=info)
-        with patch.multiple(main, Config=config, oauth_client_manager=manager, ENABLE_TOOL_SERVERS=True,
-                            authorized_mcp_connection=AsyncMock(return_value=conn),
-                            get_oauth_client_info_with_dynamic_client_registration=registration):
+        with patch.multiple(
+            main,
+            Config=config,
+            oauth_client_manager=manager,
+            ENABLE_TOOL_SERVERS=True,
+            authorized_mcp_connection=AsyncMock(return_value=conn),
+            get_oauth_client_info_with_dynamic_client_registration=registration,
+        ):
             for source in (config.replace_if_unchanged, registration, config.get):
                 source.side_effect = ValueError(MARKER)
                 with self.assertLogs(main.log, 'ERROR') as logs, self.assertRaises(HTTPException) as caught:
@@ -97,10 +126,17 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(__name__ == '__main__', 'Run directly in a separate process')
 class MetadataRegression(unittest.IsolatedAsyncioTestCase):
     async def test_pip_failure(self):
-        with patch.multiple(plugin, ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=True, OFFLINE_MODE=False,
-                            PIP_PACKAGE_INDEX_OPTIONS=[MARKER], _installed_requirements=set()), patch.object(
-            subprocess, 'check_call', side_effect=subprocess.CalledProcessError(1, [MARKER])
-        ) as install, self.assertRaises(RuntimeError) as error:
+        with (
+            patch.multiple(
+                plugin,
+                ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=True,
+                OFFLINE_MODE=False,
+                PIP_PACKAGE_INDEX_OPTIONS=[MARKER],
+                _installed_requirements=set(),
+            ),
+            patch.object(subprocess, 'check_call', side_effect=subprocess.CalledProcessError(1, [MARKER])) as install,
+            self.assertRaises(RuntimeError) as error,
+        ):
             plugin.install_frontmatter_requirements('synthetic-package')
         self.assertNotIn(MARKER, str(error.exception))
         for stream in ('stdout', 'stderr'):
@@ -109,19 +145,26 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
     async def test_preflight(self):
         client = AsyncMock()
         client.create_authorization_url.return_value = {'url': 'https://example.invalid'}
-        with patch.object(oauth, 'build_oauth_request_params', return_value={}), patch.object(
-            oauth.aiohttp, 'ClientSession'
-        ) as session:
+        with (
+            patch.object(oauth, 'build_oauth_request_params', return_value={}),
+            patch.object(oauth.aiohttp, 'ClientSession') as session,
+        ):
             http = session.return_value.__aenter__.return_value
             http.get = Mock(return_value=session.return_value)
             response = http
             response.status = 400
-            for mime, body in [('text/plain', 'invalid_client ' + MARKER),
-                               ('application/json', '{"error":"invalid_client","error_description":"' + MARKER + '"}')]:
+            for mime, body in [
+                ('text/plain', 'invalid_client ' + MARKER),
+                ('application/json', '{"error":"invalid_client","error_description":"' + MARKER + '"}'),
+            ]:
                 response.headers = {'content-type': mime}
                 response.text = AsyncMock(return_value=body)
                 with self.assertLogs(oauth.log, 'WARNING') as logs:
-                    self.assertFalse(await oauth.OAuthClientManager._preflight_authorization_url(None, client, Mock(redirect_uris=[])))
+                    self.assertFalse(
+                        await oauth.OAuthClientManager._preflight_authorization_url(
+                            None, client, Mock(redirect_uris=[])
+                        )
+                    )
                 self.assertNotIn(MARKER, str(logs.output))
 
     async def test_webhook_logs(self):
@@ -131,8 +174,9 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
 
         path = '/api/v1/channels/webhooks/test/' + MARKER
         access = logging.getLogger('uvicorn.access')
-        record = access.makeRecord(access.name, logging.INFO, '', 1, '%s - "%s %s HTTP/%s" %d',
-                                   ('local', 'POST', path, '1.1', 200), None)
+        record = access.makeRecord(
+            access.name, logging.INFO, '', 1, '%s - "%s %s HTTP/%s" %d', ('local', 'POST', path, '1.1', 200), None
+        )
         self.assertTrue(access.filter(record))
         self.assertNotIn(MARKER, record.getMessage() + repr(record.args))
         request = Request(dict(type='http', method='POST', path=path, headers=[], query_string=b''))
@@ -147,12 +191,19 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
     async def test_credential_paths(self):
         from open_webui.utils.logger import redact_webhook_url
 
-        for path in ('/api/v1/channels//webhooks/id/', '/api/v1/channels/webhooks/i d/', '/api/v1/automations/hooks/id/',
-                     '/api/v1/calendars/id/publish/', 'http://host/api/v1/channels/webhooks/id/ '):
+        for path in (
+            '/api/v1/channels//webhooks/id/',
+            '/api/v1/channels/webhooks/i d/',
+            '/api/v1/automations/hooks/id/',
+            '/api/v1/calendars/id/publish/',
+            'http://host/api/v1/channels/webhooks/id/ ',
+        ):
             for tail in ('', '.ics', '?a=' + MARKER, '/' + MARKER, ' ' + MARKER, '\n' + MARKER):
                 self.assertNotIn(MARKER, redact_webhook_url(path + MARKER + tail), path)
         line = f'local - "POST /api/v1/automations/hooks/id/{MARKER} HTTP/1.1" 200'
-        self.assertEqual(redact_webhook_url(line), 'local - "POST /api/v1/automations/hooks/id/[REDACTED] HTTP/1.1" 200')
+        self.assertEqual(
+            redact_webhook_url(line), 'local - "POST /api/v1/automations/hooks/id/[REDACTED] HTTP/1.1" 200'
+        )
         self.assertEqual(redact_webhook_url('/api/v1/calendars/id'), '/api/v1/calendars/id')
 
     async def test_webhook_spans(self):
@@ -188,27 +239,48 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_destination_and_access(self):
         from time import time
+
         manager = oauth.OAuthClientManager(Mock())
         user = SimpleNamespace(id='u', role='admin')
-        conn = {'type': 'mcp', 'config': {'enable': True}, 'url': 'https://one.invalid',
-                'auth_type': 'oauth_2.1', 'info': {'id': 'x', 'oauth_client_info': 'first'}}
+        conn = {
+            'type': 'mcp',
+            'config': {'enable': True},
+            'url': 'https://one.invalid',
+            'auth_type': 'oauth_2.1',
+            'info': {'id': 'x', 'oauth_client_info': 'first'},
+        }
         lookup = AsyncMock(return_value=[conn])
         sessions = AsyncMock()
-        session = SimpleNamespace(user_id='u', provider='mcp:x', expires_at=int(time()) + 3600,
-                                  token={'access_token': MARKER, 'refresh_token': MARKER})
+        session = SimpleNamespace(
+            user_id='u',
+            provider='mcp:x',
+            expires_at=int(time()) + 3600,
+            token={'access_token': MARKER, 'refresh_token': MARKER},
+        )
         sessions.get_session_by_provider_and_user_id.return_value = session
-        with patch.multiple(oauth, ENABLE_TOOL_SERVERS=True, Config=SimpleNamespace(get=lookup),
-                            OAuthSessions=sessions, get_verified_user_by_id=AsyncMock(return_value=user),
-                            get_oauth_runtime_config=AsyncMock()), patch.multiple(
-            main, ENABLE_TOOL_SERVERS=True, oauth_client_manager=manager
-        ), patch.object(manager, '_refresh_token', new_callable=AsyncMock) as refresh, patch.object(
-            manager, 'get_client_pair', new_callable=AsyncMock
-        ) as pair, patch.object(oauth.aiohttp, 'ClientSession') as network:
+        with (
+            patch.multiple(
+                oauth,
+                ENABLE_TOOL_SERVERS=True,
+                Config=SimpleNamespace(get=lookup),
+                OAuthSessions=sessions,
+                get_verified_user_by_id=AsyncMock(return_value=user),
+                get_oauth_runtime_config=AsyncMock(),
+            ),
+            patch.multiple(main, ENABLE_TOOL_SERVERS=True, oauth_client_manager=manager),
+            patch.object(manager, '_refresh_token', new_callable=AsyncMock) as refresh,
+            patch.object(manager, 'get_client_pair', new_callable=AsyncMock) as pair,
+            patch.object(oauth.aiohttp, 'ClientSession') as network,
+        ):
             self.assertIsNone(await manager.get_oauth_token('u', 'mcp:x', connection=conn))
-            session.token.update(_mcp_registration=oauth.mcp_registration(conn), _mcp_endpoint='https://one.invalid/token')
+            session.token.update(
+                _mcp_registration=oauth.mcp_registration(conn), _mcp_endpoint='https://one.invalid/token'
+            )
             self.assertIs(await manager.get_oauth_token('u', 'mcp:x', connection=conn), session.token)
-            for replacement in (dict(conn, url='https://two.invalid'),
-                                dict(conn, info={'id': 'x', 'oauth_client_info': 'second'})):
+            for replacement in (
+                dict(conn, url='https://two.invalid'),
+                dict(conn, info={'id': 'x', 'oauth_client_info': 'second'}),
+            ):
                 lookup.return_value = [replacement]
                 for force in (True, False):
                     self.assertIsNone(await manager.get_oauth_token('u', 'mcp:x', force, connection=replacement))
@@ -236,8 +308,13 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
 
         manager = oauth.OAuthClientManager(Mock())
         user = SimpleNamespace(id='u', role='admin')
-        conn = {'type': 'mcp', 'config': {'enable': True}, 'url': 'https://one.invalid',
-                'auth_type': 'oauth_2.1', 'info': {'id': 'x', 'oauth_client_info': 'blob'}}
+        conn = {
+            'type': 'mcp',
+            'config': {'enable': True},
+            'url': 'https://one.invalid',
+            'auth_type': 'oauth_2.1',
+            'info': {'id': 'x', 'oauth_client_info': 'blob'},
+        }
         client = AsyncMock()
         client.access_token_url = 'https://issuer.invalid/registered-token'
         client.create_authorization_url.return_value = {'state': 'state', 'url': 'https://issuer.invalid/start'}
@@ -247,13 +324,20 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         sessions = AsyncMock()
         sessions.get_session_ids.return_value = {'previous'}
         sessions.replace_session.return_value = 'new'
-        with patch.multiple(oauth, ENABLE_TOOL_SERVERS=True, OAuthSessions=sessions,
-                            Config=SimpleNamespace(get=AsyncMock(return_value=[conn])),
-                            get_verified_user_by_id=AsyncMock(return_value=user),
-                            get_optional_verified_user_from_request=AsyncMock(return_value=user),
-                            build_oauth_request_params=Mock(return_value={}),
-                            should_send_oauth_resource=Mock(return_value=False)), patch.object(
-            manager, 'get_client_pair', AsyncMock(return_value=(client, Mock(issuer=None, redirect_uris=[])))
+        with (
+            patch.multiple(
+                oauth,
+                ENABLE_TOOL_SERVERS=True,
+                OAuthSessions=sessions,
+                Config=SimpleNamespace(get=AsyncMock(return_value=[conn])),
+                get_verified_user_by_id=AsyncMock(return_value=user),
+                get_optional_verified_user_from_request=AsyncMock(return_value=user),
+                build_oauth_request_params=Mock(return_value={}),
+                should_send_oauth_resource=Mock(return_value=False),
+            ),
+            patch.object(
+                manager, 'get_client_pair', AsyncMock(return_value=(client, Mock(issuer=None, redirect_uris=[])))
+            ),
         ):
             await manager.handle_authorize(request, 'mcp:x', 'u')
             state = client.save_authorize_data.call_args.kwargs
@@ -297,21 +381,47 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         manager.get_user_role = AsyncMock(return_value='admin')
         request = Mock(base_url='http://test')
         request.app.state.oauth_manager = manager
-        config = SimpleNamespace(ENABLE_OAUTH=True, OAUTH_SUB_CLAIM='sub', OAUTH_EMAIL_CLAIM='email',
-                                 OAUTH_ALLOWED_DOMAINS=['*'], ENABLE_OAUTH_GROUP_MANAGEMENT=True,
-                                 OAUTH_GROUPS_CLAIM='groups', OAUTH_BLOCKED_GROUPS=[], ENABLE_OAUTH_GROUP_CREATION=False)
+        config = SimpleNamespace(
+            ENABLE_OAUTH=True,
+            OAUTH_SUB_CLAIM='sub',
+            OAUTH_EMAIL_CLAIM='email',
+            OAUTH_ALLOWED_DOMAINS=['*'],
+            ENABLE_OAUTH_GROUP_MANAGEMENT=True,
+            OAUTH_GROUPS_CLAIM='groups',
+            OAUTH_BLOCKED_GROUPS=[],
+            ENABLE_OAUTH_GROUP_CREATION=False,
+        )
         user = SimpleNamespace(id='u', role='user', archived_at=None, oauth={'idp': {'sub': 'sub'}})
         providers = {'idp': {}}
-        settings = SimpleNamespace(get=AsyncMock(side_effect=lambda key, default=None:
-            {'oauth.allowed_domains': ['*'], 'webui.url': 'http://test'}.get(key, default)))
+        settings = SimpleNamespace(
+            get=AsyncMock(
+                side_effect=lambda key, default=None: {'oauth.allowed_domains': ['*'], 'webui.url': 'http://test'}.get(
+                    key, default
+                )
+            )
+        )
         users = AsyncMock()
         users.get_user_by_oauth_sub.return_value = user
         groups = AsyncMock()
         groups.sync_oauth_memberships.return_value = (set(), set(), False)
-        with patch.multiple(oauth, Users=users, Groups=groups, Config=settings, OAUTH_PROVIDERS=providers,
-                            get_oauth_runtime_config=AsyncMock(return_value=config)), patch.multiple(
-            auths, Users=users, Config=settings, ENABLE_OAUTH_TOKEN_EXCHANGE=True, OAUTH_PROVIDERS=providers,
-            token_exchange_rate_limiter=None, OAUTH_TOKEN_EXCHANGE_TRUSTED_CLIENT_IDS=[]
+        with (
+            patch.multiple(
+                oauth,
+                Users=users,
+                Groups=groups,
+                Config=settings,
+                OAUTH_PROVIDERS=providers,
+                get_oauth_runtime_config=AsyncMock(return_value=config),
+            ),
+            patch.multiple(
+                auths,
+                Users=users,
+                Config=settings,
+                ENABLE_OAUTH_TOKEN_EXCHANGE=True,
+                OAUTH_PROVIDERS=providers,
+                token_exchange_rate_limiter=None,
+                OAUTH_TOKEN_EXCHANGE_TRUSTED_CLIENT_IDS=[],
+            ),
         ):
             response = await manager.handle_callback(request, 'idp', Response(), user_data=data)
             self.assertIn('error=', response.headers['location'])
@@ -330,7 +440,10 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
             self.assertIs(await oauth.merge_account_by_email(user, 'idp', 'sub', verified), user)
             link.reset_mock()
             for data in (
-                {}, {'email': user.email}, {'email_verified': True}, dict(verified, email='other@example.invalid'),
+                {},
+                {'email': user.email},
+                {'email_verified': True},
+                dict(verified, email='other@example.invalid'),
                 *(dict(verified, email_verified=value) for value in (False, None, 'false', 'true', 1)),
             ):
                 with self.assertRaises(HTTPException):
@@ -363,19 +476,32 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         users = AsyncMock()
         users.update_user_role_by_id.return_value = None
         config = SimpleNamespace(ENABLE_OAUTH_GROUP_MANAGEMENT=True)
-        with patch.multiple(oauth, Users=users, Config=SimpleNamespace(get=AsyncMock()), publish_event=AsyncMock(),
-                            get_oauth_runtime_config=AsyncMock(return_value=config)):
-            for before, after, commits in (('admin', 'user', True), ('user', 'pending', True), ('user', 'admin', False)):
+        with patch.multiple(
+            oauth,
+            Users=users,
+            Config=SimpleNamespace(get=AsyncMock()),
+            publish_event=AsyncMock(),
+            get_oauth_runtime_config=AsyncMock(return_value=config),
+        ):
+            for before, after, commits in (
+                ('admin', 'user', True),
+                ('user', 'pending', True),
+                ('user', 'admin', False),
+            ):
                 users.update_user_role_by_id.reset_mock()
                 manager.get_user_role = AsyncMock(return_value=after)
                 with self.assertRaises(HTTPException):
                     await manager.update_user_role_from_oauth(
-                        request=Mock(), user=SimpleNamespace(id='u', role=before), user_data={}, provider='idp')
+                        request=Mock(), user=SimpleNamespace(id='u', role=before), user_data={}, provider='idp'
+                    )
                 self.assertEqual(users.update_user_role_by_id.await_count, int(commits))
 
     async def test_mcp_registration_is_stable(self):
         def connection(**client):
-            info = {'id': 'x', 'oauth_client_info': oauth.encrypt_data({'client_id': 'a', 'client_secret': 's', **client})}
+            info = {
+                'id': 'x',
+                'oauth_client_info': oauth.encrypt_data({'client_id': 'a', 'client_secret': 's', **client}),
+            }
             return {'url': 'https://one.invalid', 'auth_type': 'oauth_2.1_static', 'info': info}
 
         self.assertEqual(oauth.mcp_registration(connection()), oauth.mcp_registration(connection()))
@@ -410,9 +536,15 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         metadata = {'userinfo_endpoint': 'https://idp.invalid/me', 'issuer': 'https://idp.invalid'}
         manager.get_client = Mock(return_value=SimpleNamespace(server_metadata=metadata))
         with patch.object(oauth, 'OAUTH_PROVIDERS', {'idp': {'picture_url': 'https://graph.invalid/photo'}}):
-            for url, sent in (('https://idp.invalid/a.png', True), ('https://graph.invalid/photo', True),
-                              ('https://evil.invalid/a.png', False), ('http://idp.invalid/a.png', False),
-                              ('https://idp.invalid@evil.invalid/a.png', False), ('https://[bad', False), ('', False)):
+            for url, sent in (
+                ('https://idp.invalid/a.png', True),
+                ('https://graph.invalid/photo', True),
+                ('https://evil.invalid/a.png', False),
+                ('http://idp.invalid/a.png', False),
+                ('https://idp.invalid@evil.invalid/a.png', False),
+                ('https://[bad', False),
+                ('', False),
+            ):
                 self.assertEqual(manager._picture_token('idp', url, MARKER), MARKER if sent else None, url)
 
     async def test_picture_download_limit(self):
@@ -425,13 +557,20 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         http_request = AsyncMock()
         session.__aenter__.return_value.get = Mock(return_value=http_request)
         result = SimpleNamespace(
-            ok=True, headers=Mock(), content_length=None, content=SimpleNamespace(iter_chunked=chunks),
+            ok=True,
+            headers=Mock(),
+            content_length=None,
+            content=SimpleNamespace(iter_chunked=chunks),
         )
         result.headers.get.return_value = 'image/png'
         http_request.__aenter__.return_value = result
         with patch.multiple(
-            oauth, get_ssrf_safe_session=Mock(return_value=session), validate_url=Mock(),
-            assert_identity_encoding=Mock(), OAUTH_PROFILE_IMAGE_MAX_BYTES=4, PROFILE_IMAGE_MAX_DATA_URI_SIZE=None,
+            oauth,
+            get_ssrf_safe_session=Mock(return_value=session),
+            validate_url=Mock(),
+            assert_identity_encoding=Mock(),
+            OAUTH_PROFILE_IMAGE_MAX_BYTES=4,
+            PROFILE_IMAGE_MAX_DATA_URI_SIZE=None,
             validate_image_url=Mock(),
         ):
             self.assertIsNone(await manager._process_picture_url('https://example.invalid/picture'))
@@ -442,13 +581,22 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_cache(self):
         manager = oauth.OAuthClientManager(Mock())
-        conn = {'type': 'mcp', 'config': {'enable': True}, 'auth_type': 'oauth_2.1', 'info': {'id': 'x', 'oauth_client_info': 'first'}}
+        conn = {
+            'type': 'mcp',
+            'config': {'enable': True},
+            'auth_type': 'oauth_2.1',
+            'info': {'id': 'x', 'oauth_client_info': 'first'},
+        }
         get = AsyncMock(return_value=[conn])
         manager.oauth.register = Mock(side_effect=[object(), object()])
-        with patch.multiple(oauth, ENABLE_TOOL_SERVERS=True, Config=SimpleNamespace(get=get),
-                            resolve_oauth_client_info=Mock(return_value={}),
-                            recover_oauth_client_metadata=AsyncMock(return_value={}),
-                            OAuthClientInformationFull=Mock(return_value=Mock(server_metadata=None))):
+        with patch.multiple(
+            oauth,
+            ENABLE_TOOL_SERVERS=True,
+            Config=SimpleNamespace(get=get),
+            resolve_oauth_client_info=Mock(return_value={}),
+            recover_oauth_client_metadata=AsyncMock(return_value={}),
+            OAuthClientInformationFull=Mock(return_value=Mock(server_metadata=None)),
+        ):
             first = await manager.get_client('mcp:x')
             self.assertIsNotNone(first)
             self.assertIs(await manager.get_client('mcp:x'), first)
@@ -475,18 +623,19 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
                 session.add(GroupMember(id=name, group_id=name, user_id='u', oauth_provider=provider))
             await session.commit()
 
-        config = SimpleNamespace(OAUTH_GROUPS_CLAIM='groups', OAUTH_BLOCKED_GROUPS=['local'],
-                                 ENABLE_OAUTH_GROUP_CREATION=False)
+        config = SimpleNamespace(
+            OAUTH_GROUPS_CLAIM='groups', OAUTH_BLOCKED_GROUPS=['local'], ENABLE_OAUTH_GROUP_CREATION=False
+        )
 
         async def sync(claims, token=None):
             await oauth.OAuthManager.update_user_groups(
                 None, None, Mock(id='u'), claims, {}, provider='idp', token_claims=token
             )
 
-        with patch.multiple(oauth, get_oauth_runtime_config=AsyncMock(return_value=config),
-                            publish_event=AsyncMock()), patch(
-            'open_webui.models.groups.refresh_group_sessions', new_callable=AsyncMock
-        ) as refresh:
+        with (
+            patch.multiple(oauth, get_oauth_runtime_config=AsyncMock(return_value=config), publish_event=AsyncMock()),
+            patch('open_webui.models.groups.refresh_group_sessions', new_callable=AsyncMock) as refresh,
+        ):
             for token in (None, {}):
                 await sync({}, token)
                 await sync({'groups': ' managed;manual;'}, token)
@@ -520,6 +669,7 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(grant.provider_grants(), set())
 
             from reconcile_oauth_memberships import reconcile
+
             plan = [dict(id=grant.id, group_id='managed', user_id='u', provider='idp')]
             self.assertEqual(await reconcile(plan), 1)
             with self.assertRaises(ValueError):
@@ -543,12 +693,18 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_roles_claim(self):
         manager = object.__new__(oauth.OAuthManager)
-        config = SimpleNamespace(ENABLE_OAUTH_ROLE_MANAGEMENT=True, OAUTH_ROLES_CLAIM='roles',
-                                 OAUTH_ALLOWED_ROLES=['member'], OAUTH_ADMIN_ROLES=['admin'],
-                                 DEFAULT_USER_ROLE='pending')
+        config = SimpleNamespace(
+            ENABLE_OAUTH_ROLE_MANAGEMENT=True,
+            OAUTH_ROLES_CLAIM='roles',
+            OAUTH_ALLOWED_ROLES=['member'],
+            OAUTH_ADMIN_ROLES=['admin'],
+            DEFAULT_USER_ROLE='pending',
+        )
         admin = SimpleNamespace(role='admin')
-        with patch.multiple(oauth, get_oauth_runtime_config=AsyncMock(return_value=config)), \
-                patch.object(oauth.Users, 'get_num_users', AsyncMock(return_value=2)):
+        with (
+            patch.multiple(oauth, get_oauth_runtime_config=AsyncMock(return_value=config)),
+            patch.object(oauth.Users, 'get_num_users', AsyncMock(return_value=2)),
+        ):
             # A missing claim keeps the current role; an explicit empty array revokes it.
             self.assertEqual(await manager.get_user_role(admin, {}), 'admin')
             self.assertEqual(await manager.get_user_role(admin, {'roles': ['admin']}), 'admin')
@@ -581,12 +737,22 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         group = GroupModel(id='g', name='그룹', user_id='u', created_at=1, updated_at=1, description=None)
         self.assertEqual(group.description, '')
         Config.__table__.create(db.engine)
-        await Config.upsert({
-            'user.permissions': {'chat': {'keep': True}}, 'user.permissions.chat.edit': False,
-            'user.permissions.chat.extra': None, 'user.permissions.chat.keep': False, 'openai.api_configs': {'0': {'key': 'keep'}},
-            'openai.api_configs.0.enable': False, 'old_%.a': 1, 'old_%.b': 2, 'new.b': 3,
-            'oldX%.a': 4, 'OLD_%.a': 5, 'old_abc.a': 6,
-        })
+        await Config.upsert(
+            {
+                'user.permissions': {'chat': {'keep': True}},
+                'user.permissions.chat.edit': False,
+                'user.permissions.chat.extra': None,
+                'user.permissions.chat.keep': False,
+                'openai.api_configs': {'0': {'key': 'keep'}},
+                'openai.api_configs.0.enable': False,
+                'old_%.a': 1,
+                'old_%.b': 2,
+                'new.b': 3,
+                'oldX%.a': 4,
+                'OLD_%.a': 5,
+                'old_abc.a': 6,
+            }
+        )
         for _ in range(2):
             await Config.repair_config_rows()
             await Config.rename_prefix('old_%', 'new')
@@ -595,9 +761,14 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await Config.get('openai.api_configs'), {'0': {'key': 'keep', 'enable': False}})
         expected = {'new.a': 1, 'old_%.b': 2, 'new.b': 3, 'oldX%.a': 4, 'OLD_%.a': 5, 'old_abc.a': 6}
         self.assertEqual(await Config.get_many(*expected, 'old_%.a', 'user.permissions.chat.edit'), expected)
-        await Config.upsert({'models.default_params': {'a': True, 'b': False, 'c': [True]},
-                             'models.default_params.a': 1, 'models.default_params.b': 0,
-                             'models.default_params.c': [1]})
+        await Config.upsert(
+            {
+                'models.default_params': {'a': True, 'b': False, 'c': [True]},
+                'models.default_params.a': 1,
+                'models.default_params.b': 0,
+                'models.default_params.c': [1],
+            }
+        )
         await Config.repair_config_rows()
         params = await Config.get('models.default_params')
         self.assertIs(params['a'], True)
@@ -606,8 +777,9 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(await Config.get('models.default_params.' + suffix))
         url = 'https://api.example.com'
         ambiguous = 'openai.api_configs.https://unknown.invalid.headers.x.key'
-        await Config.upsert({'openai.api_base_urls': [url], 'openai.api_configs.' + url + '.headers.x.key': 'value',
-                             ambiguous: 'keep'})
+        await Config.upsert(
+            {'openai.api_base_urls': [url], 'openai.api_configs.' + url + '.headers.x.key': 'value', ambiguous: 'keep'}
+        )
         await Config.repair_config_rows()
         self.assertEqual((await Config.get('openai.api_configs'))[url], {'headers': {'x': {'key': 'value'}}})
         self.assertEqual(await Config.get(ambiguous), 'keep')

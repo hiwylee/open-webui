@@ -74,7 +74,7 @@ def _split_api_config_fragment(fragment: str, known_keys=()) -> tuple[str, list[
     for index, char in enumerate(fragment):
         if char != '.' or not index:
             continue
-        path = fragment[index + 1:].split('.')
+        path = fragment[index + 1 :].split('.')
         if path[0] in API_CONFIG_FIELDS and all(path):
             candidates.append((fragment[:index], path))
     known = [candidate for candidate in candidates if candidate[0] in known_keys]
@@ -119,11 +119,9 @@ async def _oracle_merge_config(db, rows, *, overwrite=False):
     # Under READ COMMITTED another session may commit this key after MERGE
     # chose the insert branch. Resolve only a collision on the requested key.
     collision = (
-        f'UPDATE {target} SET value = :value_, updated_at = :ts WHERE key = :k; '
-        'IF SQL%ROWCOUNT = 0 THEN RAISE; END IF;'
+        f'UPDATE {target} SET value = :value_, updated_at = :ts WHERE key = :k; IF SQL%ROWCOUNT = 0 THEN RAISE; END IF;'
         if overwrite
-        else f'SELECT COUNT(*) INTO found_key FROM {target} WHERE key = :k; '
-        'IF found_key = 0 THEN RAISE; END IF;'
+        else f'SELECT COUNT(*) INTO found_key FROM {target} WHERE key = :k; IF found_key = 0 THEN RAISE; END IF;'
     )
     statement = text(
         'DECLARE found_key NUMBER; BEGIN '
@@ -135,7 +133,6 @@ async def _oracle_merge_config(db, rows, *, overwrite=False):
     # Acquire keys in a stable order when multiple workers seed the same defaults.
     params = [dict(k=row['key'], value_=row['value'], ts=row['updated_at']) for row in rows]
     await db.execute(statement, sorted(params, key=lambda row: row['k']))
-
 
 
 # Model
@@ -359,7 +356,7 @@ class Config(Base):
                 # SQLite LIKE can also return different-case matches.
                 if not row.key.startswith(prefix):
                     continue
-                new_key = new_prefix + '.' + row.key[len(prefix):]
+                new_key = new_prefix + '.' + row.key[len(prefix) :]
                 if await db.get(Config, new_key) is not None:
                     continue
                 # A concurrent target insert must roll back the move.

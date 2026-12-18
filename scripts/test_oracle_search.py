@@ -13,9 +13,7 @@ async def check(db):
     db.add(Knowledge(id=kid, user_id=uid, name='test', description='probe', created_at=1, updated_at=1))
     marker = '문서' + uid
     matching = set()
-    data = [
-        {'content': marker + 'x' * (n - len(marker.encode()))} for n in (3999, 4000, 4001)
-    ] + [
+    data = [{'content': marker + 'x' * (n - len(marker.encode()))} for n in (3999, 4000, 4001)] + [
         {'content': marker + '한' * 30000},
         {'content': '한' * 2000 + marker},
         {'content': None},
@@ -26,7 +24,7 @@ async def check(db):
         fid = uuid4().hex
         if record.get('content'):
             matching.add(fid)
-            if not record["content"].startswith(marker):
+            if not record['content'].startswith(marker):
                 late = fid
         db.add(File(id=fid, user_id=uid, filename='probe.txt', data=record, created_at=1, updated_at=1))
         await db.flush()
@@ -83,8 +81,12 @@ if __name__ == '__main__':
     ) and url.drivername != 'sqlite':
         raise SystemExit('Requires isolated OWUI_CONTENTCHECK on local Oracle Free.')
     os.environ.update(
-        DATABASE_HOST='', DATABASE_SCHEMA='', ORACLE_DB_USE_WALLET='false',
-        ENABLE_DB_MIGRATIONS='false', OFFLINE_MODE='true', DATABASE_TYPE=url.drivername,
+        DATABASE_HOST='',
+        DATABASE_SCHEMA='',
+        ORACLE_DB_USE_WALLET='false',
+        ENABLE_DB_MIGRATIONS='false',
+        OFFLINE_MODE='true',
+        DATABASE_TYPE=url.drivername,
     )
 
     from open_webui.internal.db import async_engine, get_async_db

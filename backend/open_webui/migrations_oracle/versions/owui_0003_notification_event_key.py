@@ -11,7 +11,7 @@ depends_on = None
 def upgrade():
     connection = op.get_bind()
     dtype, unit, size = connection.exec_driver_sql(
-        "SELECT data_type, char_used, char_length FROM user_tab_columns "
+        'SELECT data_type, char_used, char_length FROM user_tab_columns '
         "WHERE table_name = 'NOTIFICATION' AND column_name = 'EVENT_KEY'"
     ).one()
     if dtype != 'VARCHAR2' or unit != 'C' or size < 255:

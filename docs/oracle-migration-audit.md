@@ -10,31 +10,31 @@ Open WebUI 0.14.1의 커밋 `0990440f1`에서 `backend/open_webui/migrations/ver
 
 각 파일의 최상위 `upgrade()` 본문을 Python AST로 순회했다. 아래는 해당 이름의 메서드를 직접 호출하는 파일 수다. 한 파일에서 여러 번 호출해도 1건이며 한 파일이 여러 항목에 포함될 수 있다. 호출된 별도 함수의 본문이나 `downgrade()`는 집계에서 제외했다.
 
-| 작업 | 리비전 수 | Oracle 검토 항목 |
-|---|---:|---|
-| `get_bind` | 71 | 실행 중 실제 접속과 DB 상태가 필요할 수 있다. SQL 파일 생성만으로는 검증할 수 없다. |
-| `create_table` | 42 | 문자열 길이, JSON 저장, 키 유형, 예약어 |
-| `add_column` | 44 | 기존 행의 기본값, NULL 허용 여부 |
-| `create_index` | 35 | 조건부 인덱스, 중복 인덱스, 키 크기 |
-| `batch_alter_table` | 15 | 테이블 재구성 여부와 제약 조건 보존 |
-| `alter_column` | 5 | 타입 변환과 기존 값 보존 |
-| `execute` | 29 | 직접 SQL과 데이터 변경, 재실행 시 중복 |
-| `drop_column` | 8 | 삭제 전 데이터 이관 |
-| `drop_table` | 3 | 대체 테이블의 행 수와 키 대조 |
+| 작업                | 리비전 수 | Oracle 검토 항목                                                                    |
+| ------------------- | --------: | ----------------------------------------------------------------------------------- |
+| `get_bind`          |        71 | 실행 중 실제 접속과 DB 상태가 필요할 수 있다. SQL 파일 생성만으로는 검증할 수 없다. |
+| `create_table`      |        42 | 문자열 길이, JSON 저장, 키 유형, 예약어                                             |
+| `add_column`        |        44 | 기존 행의 기본값, NULL 허용 여부                                                    |
+| `create_index`      |        35 | 조건부 인덱스, 중복 인덱스, 키 크기                                                 |
+| `batch_alter_table` |        15 | 테이블 재구성 여부와 제약 조건 보존                                                 |
+| `alter_column`      |         5 | 타입 변환과 기존 값 보존                                                            |
+| `execute`           |        29 | 직접 SQL과 데이터 변경, 재실행 시 중복                                              |
+| `drop_column`       |         8 | 삭제 전 데이터 이관                                                                 |
+| `drop_table`        |         3 | 대체 테이블의 행 수와 키 대조                                                       |
 
 별도로 파일 전체를 대소문자 구분 없이 검색했다. `sa.String()`은 9개, `sa.Text()`는 69개, 단어 경계로 시작하는 `JSON(`은 53개 파일에 있었다. `sqlite` 문자열은 12개, `postgres`는 11개, `oracle`은 0개였다. 주석과 역방향 코드도 포함한 검토 후보 수다. 90개 파일을 모두 Oracle에서 개별 실행했다는 의미는 아니다.
 
 ## 실패 지점과 변경 이력
 
-| 리비전 | 관찰한 동작 | 조치 또는 확인할 위험 |
-|---|---|---|
-| [7e5b5dc7342b](../backend/open_webui/migrations/versions/7e5b5dc7342b_init.py) | `auth.id`와 `auth.email`에 길이가 없는 String을 쓴다. | 기존 Oracle Free 실행에서 `id VARCHAR2 NOT NULL`로 컴파일되어 ORA-00906으로 중단했다. 같은 파일의 `chat.share_id`는 Text에 UNIQUE를 두므로 CLOB 키 문제도 검토해야 한다. |
-| [4ace53fd72c8](../backend/open_webui/migrations/versions/4ace53fd72c8_update_folder_table_datetime.py) | 폴더 시각을 정수로 바꾸며 PostgreSQL의 epoch 변환을 지정한다. | 기존 데이터가 있다면 UTC 기준, 초 단위, NULL 처리까지 비교한다. |
-| [b10670c03dd5](../backend/open_webui/migrations/versions/b10670c03dd5_update_user_table.py) | SQLite 인덱스 처리와 PostgreSQL JSON 변환 경로가 다르다. | Oracle에서 CLOB의 JSON 인코딩 횟수와 빈 문자열 처리 결과를 대조한다. |
-| [3ff2c63645b8](../backend/open_webui/migrations/versions/3ff2c63645b8_reshape_config_to_per_key_rows.py) | 단일 설정 레코드를 키별 설정으로 바꾸고 이전 테이블을 `config_old`로 보관한다. | 구형 설정을 새 테이블로 복사하지 않은 상태에서 최신 버전으로 표시하면 설정이 사라진 것처럼 보인다. |
-| [5e7a2c9d4b13](../backend/open_webui/migrations/versions/5e7a2c9d4b13_move_chat_history_to_chat_message.py) | 대화 안의 이력을 별도 메시지 행으로 옮긴다. | 대화 수뿐 아니라 메시지 ID, 부모 관계, 본문과 첨부 메타데이터를 비교한다. |
-| [e42c8f710a36](../backend/open_webui/migrations/versions/e42c8f710a36_add_notification_inbox.py) | 동일한 세 열에 전체 인덱스와 읽지 않은 알림용 조건부 인덱스를 만든다. | 조건이 빠지면 동일한 인덱스가 두 개가 된다. 이전 ORM 초기화 시험에서 ORA-01408을 확인했다. |
-| [7d2f4b9c1e60](../backend/open_webui/migrations/versions/7d2f4b9c1e60_add_resource_pin_table.py) | `pinned_note`를 `resource_pin`으로 복사한 뒤 기존 테이블을 삭제한다. | 최신 구조를 새로 만드는 것만으로 기존 고정 항목은 옮겨지지 않는다. 복사와 검증이 끝날 때까지 원본을 유지한다. |
+| 리비전                                                                                                      | 관찰한 동작                                                                    | 조치 또는 확인할 위험                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [7e5b5dc7342b](../backend/open_webui/migrations/versions/7e5b5dc7342b_init.py)                              | `auth.id`와 `auth.email`에 길이가 없는 String을 쓴다.                          | 기존 Oracle Free 실행에서 `id VARCHAR2 NOT NULL`로 컴파일되어 ORA-00906으로 중단했다. 같은 파일의 `chat.share_id`는 Text에 UNIQUE를 두므로 CLOB 키 문제도 검토해야 한다. |
+| [4ace53fd72c8](../backend/open_webui/migrations/versions/4ace53fd72c8_update_folder_table_datetime.py)      | 폴더 시각을 정수로 바꾸며 PostgreSQL의 epoch 변환을 지정한다.                  | 기존 데이터가 있다면 UTC 기준, 초 단위, NULL 처리까지 비교한다.                                                                                                          |
+| [b10670c03dd5](../backend/open_webui/migrations/versions/b10670c03dd5_update_user_table.py)                 | SQLite 인덱스 처리와 PostgreSQL JSON 변환 경로가 다르다.                       | Oracle에서 CLOB의 JSON 인코딩 횟수와 빈 문자열 처리 결과를 대조한다.                                                                                                     |
+| [3ff2c63645b8](../backend/open_webui/migrations/versions/3ff2c63645b8_reshape_config_to_per_key_rows.py)    | 단일 설정 레코드를 키별 설정으로 바꾸고 이전 테이블을 `config_old`로 보관한다. | 구형 설정을 새 테이블로 복사하지 않은 상태에서 최신 버전으로 표시하면 설정이 사라진 것처럼 보인다.                                                                       |
+| [5e7a2c9d4b13](../backend/open_webui/migrations/versions/5e7a2c9d4b13_move_chat_history_to_chat_message.py) | 대화 안의 이력을 별도 메시지 행으로 옮긴다.                                    | 대화 수뿐 아니라 메시지 ID, 부모 관계, 본문과 첨부 메타데이터를 비교한다.                                                                                                |
+| [e42c8f710a36](../backend/open_webui/migrations/versions/e42c8f710a36_add_notification_inbox.py)            | 동일한 세 열에 전체 인덱스와 읽지 않은 알림용 조건부 인덱스를 만든다.          | 조건이 빠지면 동일한 인덱스가 두 개가 된다. 이전 ORM 초기화 시험에서 ORA-01408을 확인했다.                                                                               |
+| [7d2f4b9c1e60](../backend/open_webui/migrations/versions/7d2f4b9c1e60_add_resource_pin_table.py)            | `pinned_note`를 `resource_pin`으로 복사한 뒤 기존 테이블을 삭제한다.           | 최신 구조를 새로 만드는 것만으로 기존 고정 항목은 옮겨지지 않는다. 복사와 검증이 끝날 때까지 원본을 유지한다.                                                            |
 
 ## 기준 스키마 채택 시 판단 기준
 
@@ -52,14 +52,14 @@ Open WebUI 0.14.1의 커밋 `0990440f1`에서 `backend/open_webui/migrations/ver
 
 [기동 코드](../backend/open_webui/config.py)는 `ENABLE_DB_MIGRATIONS=true`일 때 애플리케이션 URL에 따라 이력을 선택한다. Oracle은 [전용 환경](../backend/open_webui/migrations_oracle/env.py)을 통해 다음 여섯 리비전을 순서대로 적용한다. SQLite와 PostgreSQL은 기존 90개 리비전 뒤에 `b2f9a8126d37`과 `f83db73206ad`를 적용한다. 위에서 설명한 ORA-00906은 기존 경로의 실패 기록이다.
 
-| Oracle 리비전 | 처리 |
-|---|---|
-| [owui_0001](../backend/open_webui/migrations_oracle/versions/owui_0001_tables.py) | 0.14.1 기준으로 고정한 테이블 DDL 60개를 실행한다. |
-| [owui_0002](../backend/open_webui/migrations_oracle/versions/owui_0002_indexes.py) | 인덱스 DDL 87개를 실행하고 기준 구조를 검증한다. 기본 키와 유일 제약에서 자동으로 생성되는 인덱스는 이 수에 포함되지 않는다. |
-| [owui_0003](../backend/open_webui/migrations_oracle/versions/owui_0003_notification_event_key.py) | 기존 알림 키의 문자 단위와 자료형을 확인하고 512자 미만이면 확장한다. 이미 확장된 컬럼은 유지한다. |
-| [owui_0004](../backend/open_webui/migrations_oracle/versions/owui_0004_group_member_provider.py) | 그룹 가입을 부여한 OAuth 공급자를 저장한다. 기존 가입은 출처를 판별할 수 없어 NULL로 두고 배포 전 권한을 검토한다. |
-| [owui_0005](../backend/open_webui/migrations_oracle/versions/owui_0005_group_grants.py) | 추가 공급자를 JSON으로 보관하는 CLOB 컬럼을 추가한다. [배포 절차](oracle-metadata-development.md#oauth-and-webhook-deployment)에 따라 출처 미상 권한을 검토한다. |
-| [owui_0006](../backend/open_webui/migrations_oracle/versions/owui_0006_null_semantics.py) | 빈 문자열이 NULL로 저장되는 차이를 맞춘다. 제목과 이름 등 16개 컬럼의 NOT NULL을 해제하고, 채널 구성원 고유 제약과 대소문자를 구분하지 않는 이메일 고유 인덱스를 함수 기반 인덱스로 만든다. |
+| Oracle 리비전                                                                                     | 처리                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [owui_0001](../backend/open_webui/migrations_oracle/versions/owui_0001_tables.py)                 | 0.14.1 기준으로 고정한 테이블 DDL 60개를 실행한다.                                                                                                                                          |
+| [owui_0002](../backend/open_webui/migrations_oracle/versions/owui_0002_indexes.py)                | 인덱스 DDL 87개를 실행하고 기준 구조를 검증한다. 기본 키와 유일 제약에서 자동으로 생성되는 인덱스는 이 수에 포함되지 않는다.                                                                |
+| [owui_0003](../backend/open_webui/migrations_oracle/versions/owui_0003_notification_event_key.py) | 기존 알림 키의 문자 단위와 자료형을 확인하고 512자 미만이면 확장한다. 이미 확장된 컬럼은 유지한다.                                                                                          |
+| [owui_0004](../backend/open_webui/migrations_oracle/versions/owui_0004_group_member_provider.py)  | 그룹 가입을 부여한 OAuth 공급자를 저장한다. 기존 가입은 출처를 판별할 수 없어 NULL로 두고 배포 전 권한을 검토한다.                                                                          |
+| [owui_0005](../backend/open_webui/migrations_oracle/versions/owui_0005_group_grants.py)           | 추가 공급자를 JSON으로 보관하는 CLOB 컬럼을 추가한다. [배포 절차](oracle-metadata-development.md#oauth-and-webhook-deployment)에 따라 출처 미상 권한을 검토한다.                            |
+| [owui_0006](../backend/open_webui/migrations_oracle/versions/owui_0006_null_semantics.py)         | 빈 문자열이 NULL로 저장되는 차이를 맞춘다. 제목과 이름 등 16개 컬럼의 NOT NULL을 해제하고, 채널 구성원 고유 제약과 대소문자를 구분하지 않는 이메일 고유 인덱스를 함수 기반 인덱스로 만든다. |
 
 [실행 모듈](../backend/open_webui/internal/oracle_migrations.py)은 다음 절차로 기동한다.
 
@@ -95,7 +95,6 @@ SELECT version_num FROM owui_oracle_version;
 2. 최종 구조는 Alembic의 `on_version_apply`에서 현재 head를 기록하는 트랜잭션 안에서 검사한다. 재기동 시에도 구조를 확인한다. 새 Oracle 리비전을 추가한 뒤에는 무버전 스키마를 우선 기존 기준 버전에서 채택하고 업데이트한다. 실행 모듈의 upstream head 검사도 검토한 뒤 갱신한다.
 3. `backend`에서 `python -m alembic -c open_webui/alembic-oracle.ini revision --rev-id owui_0007 -m "describe change"`로 새 파일을 생성한다. 부모가 `owui_0006`인지 확인하고 Oracle DDL과 데이터 변환, 검증, 복구 정책을 명시한다. 기존 이력과 동일한 번호를 재사용하지 않는다.
 4. 빈 설치, 기존 버전 업그레이드, 무버전 기준 구조 채택, 중도 실패, 재기동, 동시 실행을 모두 시험한다. 앱 데이터뿐 아니라 버전 행과 소유자를 확인하고 SQLite·PostgreSQL 기존 경로의 회귀 여부도 점검한다.
-
 
 ## 설계 근거
 

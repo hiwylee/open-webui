@@ -15,7 +15,15 @@ from open_webui.models.chat_views import ChatViewState
 from open_webui.models.notifications import emit_changes
 from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS
 from open_webui.models.comments import delete_resource_comments
-from open_webui.internal.db import Base, text_sort_key, JSONField, get_async_db, get_async_db_context, strip_nul_from_json, table_sql
+from open_webui.internal.db import (
+    Base,
+    text_sort_key,
+    JSONField,
+    get_async_db,
+    get_async_db_context,
+    strip_nul_from_json,
+    table_sql,
+)
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.automations import AutomationRun
 from open_webui.models.chat_messages import ChatMessage, ChatMessages

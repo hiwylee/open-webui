@@ -123,8 +123,10 @@ def verify_oracle_schema(
             # owui_0006 drops NOT NULL where the application saves empty strings.
             relaxed = baseline and col.info.get('oracle_empty')
             if not valid or ((nullable == 'Y') != col.nullable and not relaxed):
-                errors.append(f'{table}.{key}: expected {expected} nullable={col.nullable}, '
-                              f'found {dtype} length={length} precision={precision} scale={scale} nullable={nullable}')
+                errors.append(
+                    f'{table}.{key}: expected {expected} nullable={col.nullable}, '
+                    f'found {dtype} length={length} precision={precision} scale={scale} nullable={nullable}'
+                )
         for extra, details in actual.items():
             if details[-2] == 'N' and not details[-1]:
                 errors.append(f'{table}.{extra}: unexpected required column')
@@ -147,8 +149,10 @@ def verify_oracle_schema(
                 if checks.get((table, name(constraint.name))) != str(constraint.sqltext).strip():
                     errors.append(f'{table}: missing or incompatible check {constraint.name}')
         expected_refs = {
-            tuple((name(f.parent.name), owner, name(f.column.table.name), name(f.column.name),
-                   f.ondelete or 'NO ACTION') for f in con.elements)
+            tuple(
+                (name(f.parent.name), owner, name(f.column.table.name), name(f.column.name), f.ondelete or 'NO ACTION')
+                for f in con.elements
+            )
             for con in model.foreign_key_constraints
         }
         if {tuple(group) for (t, k, _), group in keys.items() if t == table and k == 'R'} != expected_refs:
@@ -158,8 +162,10 @@ def verify_oracle_schema(
             for expr in index.expressions:
                 desc = getattr(expr, 'modifier', None) is operators.desc_op
                 expected_cols.append((name(expr.element.name if desc else expr.name), 'DESC' if desc else 'ASC'))
-            if not any(t == table and unique == index.unique and cols == expected_cols
-                       for (t, _, unique), cols in indexes.items()):
+            if not any(
+                t == table and unique == index.unique and cols == expected_cols
+                for (t, _, unique), cols in indexes.items()
+            ):
                 # Index names inherit quoting from tables such as "file", and a quoted
                 # name ignores upper(). The frozen DDL creates them all in upper case.
                 index_name = str(index.name).upper()
@@ -178,5 +184,7 @@ def verify_oracle_schema(
                 errors.append(f'{table}: missing or incompatible index {index.lower()}')
 
     if errors:
-        raise RuntimeError(f'Oracle schema {owner} is incompatible ({len(errors)} differences): ' + '; '.join(errors[:15]))
+        raise RuntimeError(
+            f'Oracle schema {owner} is incompatible ({len(errors)} differences): ' + '; '.join(errors[:15])
+        )
     return missing

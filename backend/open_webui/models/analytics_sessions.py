@@ -374,7 +374,9 @@ def oracle_output_items():
         "JSON_TABLE(CASE WHEN JSON_VALUE(chat_message.output, '$.type()') = 'array' THEN chat_message.output END, "
         f"'$[*]' COLUMNS (ordinal FOR ORDINALITY, {columns})) item"
     )
-    fields = [literal_column(f'item.{p}_{key}', String(4000)).label(f'{p}_{key}') for key in OUTPUT_FIELDS for p in 'vq']
+    fields = [
+        literal_column(f'item.{p}_{key}', String(4000)).label(f'{p}_{key}') for key in OUTPUT_FIELDS for p in 'vq'
+    ]
     items = select(literal_column('item.ordinal', Integer).label('ordinal'), *fields).select_from(source).lateral()
     return items, items.c.ordinal - 1, lambda key: func.coalesce(items.c[f'v_{key}'], items.c[f'q_{key}'])
 

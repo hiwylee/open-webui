@@ -3,6 +3,7 @@
 Run under the backend environment with a loopback Oracle Free DATABASE_URL.
 Only the generated user's rows are removed.
 """
+
 import asyncio
 import os
 import secrets
@@ -22,8 +23,12 @@ async def main():
     ):
         raise SystemExit('Requires a dedicated local OWUI_AUTHCHECK owner in FREEPDB1.')
     os.environ.update(
-        DATABASE_HOST='', DATABASE_SCHEMA='', DATABASE_TYPE='oracle+oracledb',
-        ORACLE_DB_USE_WALLET='false', ENABLE_DB_MIGRATIONS='false', OFFLINE_MODE='true',
+        DATABASE_HOST='',
+        DATABASE_SCHEMA='',
+        DATABASE_TYPE='oracle+oracledb',
+        ORACLE_DB_USE_WALLET='false',
+        ENABLE_DB_MIGRATIONS='false',
+        OFFLINE_MODE='true',
     )
     from open_webui.internal.db import AsyncSessionLocal, async_engine
     from open_webui.models.auth_sessions import AuthSession
@@ -36,8 +41,18 @@ async def main():
     now = int(time.time())
     async with AsyncSessionLocal() as db:
         db.add(Auth(id=uid, email=email, password=await get_password_hash(secrets.token_hex(20))))
-        db.add(User(id=uid, name='Probe', role='user', email=email, created_at=now,
-                    updated_at=now, last_active_at=now, profile_image_url='/user.png'))
+        db.add(
+            User(
+                id=uid,
+                name='Probe',
+                role='user',
+                email=email,
+                created_at=now,
+                updated_at=now,
+                last_active_at=now,
+                profile_image_url='/user.png',
+            )
+        )
         await db.commit()
     try:
         for round_number in range(2):
@@ -51,8 +66,17 @@ async def main():
                 assert new is not None
                 assert await Auths.update_mfa_by_id(auth, MfaData(), db=db) is None
                 sid = str(uuid4())
-                db.add(AuthSession(id=sid, user_id=uid, refresh_token_id=str(uuid4()), data={},
-                                   created_at=now, updated_at=now, expires_at=now + 600))
+                db.add(
+                    AuthSession(
+                        id=sid,
+                        user_id=uid,
+                        refresh_token_id=str(uuid4()),
+                        data={},
+                        created_at=now,
+                        updated_at=now,
+                        expires_at=now + 600,
+                    )
+                )
                 await db.commit()
             claims = dict(id=uid, typ='session', session_stamp=new.session_stamp, mfa_verified=True)
             tokens = [decode_token(create_token(data)) for data in (claims, dict(claims, sid=sid))]

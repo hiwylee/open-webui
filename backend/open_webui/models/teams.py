@@ -245,7 +245,9 @@ def member_count():
 def ancestor_teams(team_ids):
     """These teams and every team above them. UNION also terminates on externally introduced cycles."""
     chain = select(Team.id.label('team_id')).where(Team.id.in_(team_ids)).cte(recursive=True)
-    return recursive_union(chain, select(Team.parent_id).join(chain, Team.id == chain.c.team_id).where(Team.parent_id.isnot(None)))
+    return recursive_union(
+        chain, select(Team.parent_id).join(chain, Team.id == chain.c.team_id).where(Team.parent_id.isnot(None))
+    )
 
 
 def descendant_teams(team_ids):
@@ -613,9 +615,7 @@ class TeamsTable:
                 # Oracle rejects a top-level recursive WITH before DELETE.
                 team_ids = (await db.scalars(team_ids)).all()
             await db.execute(
-                delete(TeamMember).where(
-                    TeamMember.team_id.in_(team_ids), TeamMember.user_id.in_(removed)
-                )
+                delete(TeamMember).where(TeamMember.team_id.in_(team_ids), TeamMember.user_id.in_(removed))
             )
             await db.execute(update(Team).where(Team.id == team_id).values(updated_at=int(time.time())))
             await db.commit()

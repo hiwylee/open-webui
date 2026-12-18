@@ -90,15 +90,15 @@ Stop writes, create a consistent SQLite backup and verify its integrity. Invento
 
 All paths are relative to `backend/open_webui/`.
 
-| Module | Oracle behavior to verify |
-| --- | --- |
-| `internal/db.py` | Applies Wallet arguments to both sync and async engines. Registers metadata hooks. The recursive query helper uses CYCLE and DISTINCT on Oracle. |
-| `internal/oracle_compatibility.py` | Validates Wallet settings. Handles reserved table names, constrained key widths, duplicate indexes, JSON null and path reads, and Boolean comparisons. |
-| `models/config.py` | Formats the MERGE target from the mapped table and its schema. In a concurrent primary-key race, seeding preserves the committed value and explicit upsert applies the requested value. Other keys in the batch must survive. |
-| `models/groups.py` | Uses the recursive helper for ancestors, descendants and inherited user memberships. Takes the hierarchy lock through `DBMS_LOCK`, or a table lock without the grant. |
-| `models/teams.py` | Uses the same helper for parent and child teams. |
-| `internal/db.py` `claim_rows` | Claims due timers, automations and calendars with FOR UPDATE STOPKEY, or the ORA-02014 fallback. |
-| `retrieval/vector/dbs/oracle23ai.py` | Array DML with LONG text and native JSON binds, CLOB fetches as strings, unlimited `get` and `query`, validated filter keys. |
+| Module                               | Oracle behavior to verify                                                                                                                                                                                                     |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `internal/db.py`                     | Applies Wallet arguments to both sync and async engines. Registers metadata hooks. The recursive query helper uses CYCLE and DISTINCT on Oracle.                                                                              |
+| `internal/oracle_compatibility.py`   | Validates Wallet settings. Handles reserved table names, constrained key widths, duplicate indexes, JSON null and path reads, and Boolean comparisons.                                                                        |
+| `models/config.py`                   | Formats the MERGE target from the mapped table and its schema. In a concurrent primary-key race, seeding preserves the committed value and explicit upsert applies the requested value. Other keys in the batch must survive. |
+| `models/groups.py`                   | Uses the recursive helper for ancestors, descendants and inherited user memberships. Takes the hierarchy lock through `DBMS_LOCK`, or a table lock without the grant.                                                         |
+| `models/teams.py`                    | Uses the same helper for parent and child teams.                                                                                                                                                                              |
+| `internal/db.py` `claim_rows`        | Claims due timers, automations and calendars with FOR UPDATE STOPKEY, or the ORA-02014 fallback.                                                                                                                              |
+| `retrieval/vector/dbs/oracle23ai.py` | Array DML with LONG text and native JSON binds, CLOB fetches as strings, unlimited `get` and `query`, validated filter keys.                                                                                                  |
 
 For a separate schema owner, set `DATABASE_SCHEMA` to the exact owner name. Grant the application account only the necessary object privileges. Test with a same-named config table in the login schema and verify that it is unchanged. This setting applies to ORM metadata. The vector client's raw SQL uses the connected account's current schema.
 
