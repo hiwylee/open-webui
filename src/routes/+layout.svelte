@@ -31,6 +31,7 @@
 		isLastActiveTab,
 		isApp,
 		appInfo,
+		appData,
 		channels,
 		channelId,
 		channelRequestQueues,
