@@ -45,6 +45,8 @@ The fork configures both the synchronous startup engine and asynchronous request
 
 Oracle checks the JSON type of the internal chat flag. Store a Boolean. The string "true" does not count as true on Oracle or SQLite and may be coerced to true on PostgreSQL. Knowledge searches extract the body as a CLOB before applying the search window.
 
+The `oracle23ai` vector client writes with array DML, one round trip per 500 rows. It sends chunk text as an inline LONG bind and metadata as native JSON, so text and metadata of any size are stored. Upsert deletes the given IDs and inserts the new rows in one transaction, and the last duplicate ID wins. Reads fetch CLOBs as strings and return metadata through `JSON_SERIALIZE`, so numbers keep their Python types. `get()` and `query()` without a limit return every row. An empty ID list deletes nothing. Metadata filter keys must be simple identifiers in every operation.
+
 Oracle compares webhook tokens in full. Chat titles, note titles and knowledge filenames sort by the first 1,000 characters, with ID as the tie breaker. Config repair retains conflicting legacy rows for review. Task title and due date sorts also use bounded text keys.
 
 ### OAuth and webhook deployment
@@ -73,6 +75,7 @@ python scripts/test_plugin_failures.py
 python scripts/test_oracle_migrations.py
 python scripts/test_oracle_metadata.py
 python scripts/test_metadata_dialects.py
+python scripts/test_oracle_vector.py
 ```
 
 ### SQLite rehearsal
@@ -90,6 +93,7 @@ All paths are relative to `backend/open_webui/`.
 | `models/config.py` | Formats the MERGE target from the mapped table and its schema. In a concurrent primary-key race, seeding preserves the committed value and explicit upsert applies the requested value. Other keys in the batch must survive. |
 | `models/groups.py` | Uses the recursive helper for ancestors, descendants and inherited user memberships. |
 | `models/teams.py` | Uses the same helper for parent and child teams. |
+| `retrieval/vector/dbs/oracle23ai.py` | Array DML with LONG text and native JSON binds, CLOB fetches as strings, unlimited `get` and `query`, validated filter keys. |
 
 For a separate schema owner, set `DATABASE_SCHEMA` to the exact owner name. Grant the application account only the necessary object privileges. Test with a same-named config table in the login schema and verify that it is unchanged. This setting applies to ORM metadata. The vector client's raw SQL uses the connected account's current schema.
 

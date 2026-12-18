@@ -63,13 +63,23 @@ log = logging.getLogger(__name__)
 _SAFE_METADATA_KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 
 
+# Rows per array DML round trip. Each executemany() sends one batch.
+_BATCH_SIZE = 500
+# Rows fetched per round trip for get() and query().
+_FETCH_SIZE = 1000
+# Metadata is stored as native JSON (OSON) and read back as text so that numbers keep their
+# Python types (int/float), as with the other vector backends.
+_ROW_COLUMNS = 'dc.id, dc.text, JSON_SERIALIZE(dc.vmetadata RETURNING CLOB)'
+
+
 def _metadata_where(filter: Optional[dict]) -> tuple[str, dict[str, Any]]:
+    """Validated metadata conditions for an aliased document_chunk dc. Keys are spliced into the JSON path."""
     clause = ''
     params: dict[str, Any] = {}
     for i, (key, op, value) in enumerate(iter_filter_conditions(filter)):
         if not isinstance(key, str) or not _SAFE_METADATA_KEY_RE.fullmatch(key):
             raise ValueError(f'Invalid Oracle metadata filter key: {key!r}')
-        json_value = f"JSON_VALUE(dc.vmetadata, '$.{key}' RETURNING VARCHAR2(4096))"
+        json_value = f"JSON_VALUE(dc.vmetadata, '$.{key}' RETURNING VARCHAR2(4000))"
         if op == '$in':
             names = [f'value_{i}_{j}' for j, _ in enumerate(value)]
             clause += f' AND {json_value} IN ({", ".join(f":{name}" for name in names)})' if names else ' AND 1 = 0'
@@ -197,6 +207,10 @@ class Oracle23aiClient(VectorDBBase):
         """
         if metadata.type_code is oracledb.DB_TYPE_VECTOR:
             return cursor.var(metadata.type_code, arraysize=cursor.arraysize, outconverter=list)
+        if metadata.type_code is oracledb.DB_TYPE_CLOB:
+            # Fetch CLOBs inline as str. LOB locators need a round trip per value and
+            # can't be read once the connection has gone back to the pool.
+            return cursor.var(oracledb.DB_TYPE_LONG, arraysize=cursor.arraysize)
 
     def _initialize_database(self, connection) -> None:
         """
@@ -354,49 +368,56 @@ class Oracle23aiClient(VectorDBBase):
         """
         return JSONCodec.loads(json_str) if json_str else {}
 
+    def _item_rows(self, collection_name: str, items: List[VectorItem]) -> List[Dict[str, Any]]:
+        return [
+            {
+                'id': item['id'],
+                'collection_name': collection_name,
+                'text': item['text'],
+                # Bound as native JSON (OSON): no text parsing and no 4000-byte VARCHAR2 limit.
+                'metadata': process_metadata(item['metadata']) if item['metadata'] else {},
+                'vector': self._vector_to_blob(item['vector']),
+            }
+            for item in items
+        ]
+
+    def _insert_rows(self, cursor, rows: List[Dict[str, Any]]) -> None:
+        """Array DML: one round trip per batch instead of one per row."""
+        for start in range(0, len(rows), _BATCH_SIZE):
+            # LONG sends text of any length inline. A CLOB bind would create a temporary LOB per row.
+            cursor.setinputsizes(text=oracledb.DB_TYPE_LONG, metadata=oracledb.DB_TYPE_JSON)
+            cursor.executemany(
+                """
+                INSERT INTO document_chunk (id, collection_name, text, vmetadata, vector)
+                VALUES (:id, :collection_name, :text, :metadata, :vector)
+                """,
+                rows[start : start + _BATCH_SIZE],
+            )
+
+    def _get_result(self, rows) -> Optional[GetResult]:
+        if not rows:
+            return None
+        return GetResult(
+            ids=[[row[0] for row in rows]],
+            documents=[['' if row[1] is None else row[1] for row in rows]],
+            metadatas=[[self._json_to_metadata(row[2]) for row in rows]],
+        )
+
     def insert(self, collection_name: str, items: List[VectorItem]) -> None:
         """
-        Insert vector items into the database.
-
-        Args:
-            collection_name (str): Name of the collection
-            items (List[VectorItem]): List of vector items to insert
+        Insert vector items into the database with array DML.
 
         Raises:
-            Exception: If insertion fails
-
-        Example:
-            >>> client = Oracle23aiClient()
-            >>> items = [
-            ...     {"id": "1", "text": "Sample text", "vector": [0.1, 0.2, ...], "metadata": {"source": "doc1"}},
-            ...     {"id": "2", "text": "Another text", "vector": [0.3, 0.4, ...], "metadata": {"source": "doc2"}}
-            ... ]
-            >>> client.insert("my_collection", items)
+            Exception: If insertion fails, including a duplicate ID. Nothing is committed then.
         """
         log.debug("Inserting %s items into collection '%s'.", len(items), collection_name)
+        if not items:
+            return
 
         with self.get_connection() as connection:
             try:
                 with connection.cursor() as cursor:
-                    for item in items:
-                        vector_blob = self._vector_to_blob(item['vector'])
-                        metadata_json = self._metadata_to_json(item['metadata'])
-
-                        cursor.execute(
-                            """
-                            INSERT INTO document_chunk 
-                            (id, collection_name, text, vmetadata, vector) 
-                            VALUES (:id, :collection_name, :text, :metadata, :vector)
-                        """,
-                            {
-                                'id': item['id'],
-                                'collection_name': collection_name,
-                                'text': item['text'],
-                                'metadata': metadata_json,
-                                'vector': vector_blob,
-                            },
-                        )
-
+                    self._insert_rows(cursor, self._item_rows(collection_name, items))
                 connection.commit()
                 log.debug("Successfully inserted %s items into collection '%s'.", len(items), collection_name)
 
@@ -407,64 +428,30 @@ class Oracle23aiClient(VectorDBBase):
 
     def upsert(self, collection_name: str, items: List[VectorItem]) -> None:
         """
-        Update or insert vector items into the database.
+        Replace items with the same IDs or insert them, in one transaction.
 
-        If an item with the same ID exists, it will be updated;
-        otherwise, it will be inserted.
-
-        Args:
-            collection_name (str): Name of the collection
-            items (List[VectorItem]): List of vector items to upsert
+        Deletes the existing rows by primary key and inserts the new ones with array DML.
+        A MERGE cannot take the inline LONG text bind, and a CLOB bind costs a temporary LOB per row.
 
         Raises:
-            Exception: If upsert operation fails
-
-        Example:
-            >>> client = Oracle23aiClient()
-            >>> items = [
-            ...     {"id": "1", "text": "Updated text", "vector": [0.1, 0.2, ...], "metadata": {"source": "doc1"}},
-            ...     {"id": "3", "text": "New item", "vector": [0.5, 0.6, ...], "metadata": {"source": "doc3"}}
-            ... ]
-            >>> client.upsert("my_collection", items)
+            Exception: If the upsert fails. Nothing is committed then.
         """
         log.debug("Upserting %s items into collection '%s'.", len(items), collection_name)
+        if not items:
+            return
 
+        rows = self._item_rows(collection_name, items)
+        # The last occurrence of an ID wins, as with consecutive MERGE statements.
+        rows = list({row['id']: row for row in rows}.values())
         with self.get_connection() as connection:
             try:
                 with connection.cursor() as cursor:
-                    for item in items:
-                        vector_blob = self._vector_to_blob(item['vector'])
-                        metadata_json = self._metadata_to_json(item['metadata'])
-
-                        cursor.execute(
-                            """
-                            MERGE INTO document_chunk d
-                            USING (SELECT :merge_id as id FROM dual) s
-                            ON (d.id = s.id)
-                            WHEN MATCHED THEN
-                                UPDATE SET 
-                                    collection_name = :upd_collection_name,
-                                    text = :upd_text,
-                                    vmetadata = :upd_metadata,
-                                    vector = :upd_vector
-                            WHEN NOT MATCHED THEN
-                                INSERT (id, collection_name, text, vmetadata, vector)
-                                VALUES (:ins_id, :ins_collection_name, :ins_text, :ins_metadata, :ins_vector)
-                        """,
-                            {
-                                'merge_id': item['id'],
-                                'upd_collection_name': collection_name,
-                                'upd_text': item['text'],
-                                'upd_metadata': metadata_json,
-                                'upd_vector': vector_blob,
-                                'ins_id': item['id'],
-                                'ins_collection_name': collection_name,
-                                'ins_text': item['text'],
-                                'ins_metadata': metadata_json,
-                                'ins_vector': vector_blob,
-                            },
+                    for start in range(0, len(rows), _BATCH_SIZE):
+                        cursor.executemany(
+                            'DELETE FROM document_chunk WHERE id = :id',
+                            [{'id': row['id']} for row in rows[start : start + _BATCH_SIZE]],
                         )
-
+                    self._insert_rows(cursor, rows)
                 connection.commit()
                 log.debug("Successfully upserted %s items into collection '%s'.", len(items), collection_name)
 
@@ -524,8 +511,7 @@ class Oracle23aiClient(VectorDBBase):
 
                         cursor.execute(
                             f"""
-                            SELECT dc.id, dc.text,
-                                JSON_SERIALIZE(dc.vmetadata RETURNING VARCHAR2(4096)) as vmetadata,
+                            SELECT {_ROW_COLUMNS},
                                 VECTOR_DISTANCE(dc.vector, :query_vector, COSINE) as distance
                             FROM document_chunk dc
                             WHERE dc.collection_name = :collection_name{filter_clause}
@@ -544,10 +530,8 @@ class Oracle23aiClient(VectorDBBase):
 
                         for row in results:
                             ids[qid].append(row[0])
-                            documents[qid].append(row[1].read() if isinstance(row[1], oracledb.LOB) else str(row[1]))
-                            # 🔧 FIXED: Parse JSON metadata properly
-                            metadata_str = row[2].read() if isinstance(row[2], oracledb.LOB) else row[2]
-                            metadatas[qid].append(self._json_to_metadata(metadata_str))
+                            documents[qid].append('' if row[1] is None else row[1])
+                            metadatas[qid].append(self._json_to_metadata(row[2]))
                             distances[qid].append((2.0 - float(row[3])) / 2.0)
 
             log.debug('Search completed. Found %s total results.', sum(len(ids[i]) for i in range(num_queries)))
@@ -562,66 +546,33 @@ class Oracle23aiClient(VectorDBBase):
         """
         Query items based on metadata filters.
 
-        Retrieves items that match specified metadata criteria.
-
         Args:
             collection_name (str): Name of the collection to query
             filter (Dict[str, Any]): Metadata filters to apply
-            limit (Optional[int]): Maximum number of results to return
+            limit (Optional[int]): Maximum number of results to return. None returns every match.
 
         Returns:
             Optional[GetResult]: Query results containing ids, documents, and metadata
-
-        Example:
-            >>> client = Oracle23aiClient()
-            >>> filter = {"source": "doc1", "category": "finance"}
-            >>> results = client.query("my_collection", filter, limit=20)
-            >>> if results:
-            ...     print(f"Found {len(results.ids[0])} matching documents")
         """
         log.debug("Querying items from collection '%s' with filters.", collection_name)
 
         try:
-            limit = limit or 100
-
-            query = """
-                SELECT id, text, JSON_SERIALIZE(vmetadata RETURNING VARCHAR2(4096)) as vmetadata 
-                FROM document_chunk
-                WHERE collection_name = :collection_name
-            """
-
-            params = {'collection_name': collection_name}
-
-            for i, (key, value) in enumerate(filter.items()):
-                param_name = f'value_{i}'
-                query += f" AND JSON_VALUE(vmetadata, '$.{key}' RETURNING VARCHAR2(4096)) = :{param_name}"
-                params[param_name] = str(value)
-
-            query += ' FETCH FIRST :limit ROWS ONLY'
-            params['limit'] = limit
+            filter_clause, params = _metadata_where(filter)
+            query = f'SELECT {_ROW_COLUMNS} FROM document_chunk dc WHERE dc.collection_name = :collection_name{filter_clause}'
+            params['collection_name'] = collection_name
+            if limit is not None:
+                query += ' FETCH FIRST :limit ROWS ONLY'
+                params['limit'] = max(int(limit), 0)
 
             with self.get_connection() as connection:
                 with connection.cursor() as cursor:
+                    cursor.arraysize = cursor.prefetchrows = _FETCH_SIZE
                     cursor.execute(query, params)
                     results = cursor.fetchall()
 
             if not results:
                 log.debug('No results found for query.')
-                return None
-
-            ids = [[row[0] for row in results]]
-            documents = [[row[1].read() if isinstance(row[1], oracledb.LOB) else str(row[1]) for row in results]]
-            # 🔧 FIXED: Parse JSON metadata properly
-            metadatas = [
-                [
-                    self._json_to_metadata(row[2].read() if isinstance(row[2], oracledb.LOB) else row[2])
-                    for row in results
-                ]
-            ]
-
-            log.debug('Query completed. Found %s results.', len(results))
-
-            return GetResult(ids=ids, documents=documents, metadatas=metadatas)
+            return self._get_result(results)
 
         except Exception as e:
             log.exception(f'Error during query: {e}')
@@ -631,54 +582,26 @@ class Oracle23aiClient(VectorDBBase):
         """
         Get all items in a collection.
 
-        Retrieves items from a specified collection up to the limit.
-
         Args:
             collection_name (str): Name of the collection to retrieve
-            limit (Optional[int]): Maximum number of items to retrieve
 
         Returns:
             Optional[GetResult]: Result containing ids, documents, and metadata
-
-        Example:
-            >>> client = Oracle23aiClient()
-            >>> results = client.get("my_collection", limit=50)
-            >>> if results:
-            ...     print(f"Retrieved {len(results.ids[0])} documents from collection")
         """
 
         try:
-            limit = 1000  # Hardcoded limit for get operation
-
             with self.get_connection() as connection:
                 with connection.cursor() as cursor:
+                    cursor.arraysize = cursor.prefetchrows = _FETCH_SIZE
                     cursor.execute(
-                        """
-                        SELECT /*+ MONITOR */ id, text, JSON_SERIALIZE(vmetadata RETURNING VARCHAR2(4096)) as vmetadata
-                        FROM document_chunk
-                        WHERE collection_name = :collection_name
-                        FETCH FIRST :limit ROWS ONLY
-                    """,
-                        {'collection_name': collection_name, 'limit': limit},
+                        f'SELECT {_ROW_COLUMNS} FROM document_chunk dc WHERE dc.collection_name = :collection_name',
+                        {'collection_name': collection_name},
                     )
-
                     results = cursor.fetchall()
 
             if not results:
                 log.debug('No results found.')
-                return None
-
-            ids = [[row[0] for row in results]]
-            documents = [[row[1].read() if isinstance(row[1], oracledb.LOB) else str(row[1]) for row in results]]
-            # 🔧 FIXED: Parse JSON metadata properly
-            metadatas = [
-                [
-                    self._json_to_metadata(row[2].read() if isinstance(row[2], oracledb.LOB) else row[2])
-                    for row in results
-                ]
-            ]
-
-            return GetResult(ids=ids, documents=documents, metadatas=metadatas)
+            return self._get_result(results)
 
         except Exception as e:
             log.exception(f'Error during get: {e}')
@@ -691,48 +614,38 @@ class Oracle23aiClient(VectorDBBase):
         filter: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Delete items from the database.
+        Delete items from a collection by IDs and/or metadata filters.
 
-        Deletes items from a collection based on IDs or metadata filters.
-
-        Args:
-            collection_name (str): Name of the collection to delete from
-            ids (Optional[List[str]]): Specific item IDs to delete
-            filter (Optional[Dict[str, Any]]): Metadata filters for deletion
+        An empty ID list deletes nothing. Without IDs and filters the whole collection is deleted.
 
         Raises:
             Exception: If deletion fails
-
-        Example:
-            >>> client = Oracle23aiClient()
-            >>> # Delete specific items by ID
-            >>> client.delete("my_collection", ids=["1", "3", "5"])
-            >>> # Or delete by metadata filter
-            >>> client.delete("my_collection", filter={"source": "deprecated_source"})
         """
         log.debug("Deleting items from collection '%s'.", collection_name)
+        if ids is not None and not ids:
+            log.debug("No IDs given, nothing deleted from collection '%s'.", collection_name)
+            return
 
         try:
-            query = 'DELETE FROM document_chunk WHERE collection_name = :collection_name'
-            params = {'collection_name': collection_name}
-
-            if ids:
-                # 🔧 FIXED: Use proper parameterized query to prevent SQL injection
-                placeholders = ','.join([f':id_{i}' for i in range(len(ids))])
-                query += f' AND id IN ({placeholders})'
-                for i, id_val in enumerate(ids):
-                    params[f'id_{i}'] = id_val
-
-            if filter:
-                for i, (key, value) in enumerate(filter.items()):
-                    param_name = f'value_{i}'
-                    query += f" AND JSON_VALUE(vmetadata, '$.{key}' RETURNING VARCHAR2(4096)) = :{param_name}"
-                    params[param_name] = str(value)
+            filter_clause, filter_params = _metadata_where(filter)
+            query = f'DELETE FROM document_chunk dc WHERE dc.collection_name = :collection_name{filter_clause}'
+            params = {'collection_name': collection_name, **filter_params}
 
             with self.get_connection() as connection:
                 with connection.cursor() as cursor:
-                    cursor.execute(query, params)
-                    deleted = cursor.rowcount
+                    if ids:
+                        # Array DML by primary key: one round trip per batch and one statement text.
+                        query += ' AND dc.id = :id'
+                        unique_ids = list(dict.fromkeys(ids))
+                        deleted = 0
+                        for start in range(0, len(unique_ids), _BATCH_SIZE):
+                            cursor.executemany(
+                                query, [{**params, 'id': id} for id in unique_ids[start : start + _BATCH_SIZE]]
+                            )
+                            deleted += cursor.rowcount
+                    else:
+                        cursor.execute(query, params)
+                        deleted = cursor.rowcount
                 connection.commit()
 
             log.info("Deleted %s items from collection '%s'.", deleted, collection_name)
@@ -809,7 +722,7 @@ class Oracle23aiClient(VectorDBBase):
                 with connection.cursor() as cursor:
                     cursor.execute(
                         """
-                        SELECT COUNT(*)
+                        SELECT 1
                         FROM document_chunk
                         WHERE collection_name = :collection_name
                         FETCH FIRST 1 ROWS ONLY
@@ -817,9 +730,8 @@ class Oracle23aiClient(VectorDBBase):
                         {'collection_name': collection_name},
                     )
 
-                    count = cursor.fetchone()[0]
-
-            return count > 0
+                    # Stop at the first row of the collection index instead of counting them all.
+                    return cursor.fetchone() is not None
 
         except Exception as e:
             log.exception(f'Error checking collection existence: {e}')
