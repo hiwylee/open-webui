@@ -1,235 +1,262 @@
-"""
-Oracle Compatibility Layer for Open WebUI
+"""Oracle metadata database support for sync and async SQLAlchemy engines."""
 
-자동으로 SQLAlchemy 타입을 Oracle 호환으로 변환합니다:
-- VARCHAR2 길이 없으면 기본값(4000) 설정
-- JSON → JSONField (CLOB 기반) 변환
-- SMALLINT → NUMBER 변환
-"""
-
+import json
 import logging
-from sqlalchemy import String, JSON, SmallInteger
-from sqlalchemy.types import TypeDecorator
+import os
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    String,
+    Table,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+    case,
+    event,
+    func,
+    literal,
+    literal_column,
+    or_,
+    type_coerce,
+)
+from sqlalchemy.sql import quoted_name
+
+
+# Columns upstream declares nullable although its API models require a string.
+REQUIRED_TEXT = {
+    'channel': {'name'},
+    'chat': {'title'},
+    'file': {'filename'},
+    'folder': {'name'},
+    'function': {'content'},
+    'group': {'name', 'description'},
+    'knowledge': {'name', 'description'},
+    'memory': {'content'},
+    'message': {'content'},
+    'message_reaction': {'name'},
+    'model': {'name'},
+    'note': {'title'},
+    'prompt': {'name', 'content'},
+    'shared_chat': {'title'},
+    'skill': {'name', 'content'},
+    'tool': {'name', 'content'},
+}
+
+
+class _EmptyString(TypeDecorator):
+    """Oracle stores '' as NULL. Read it back as the empty string the application saved."""
+
+    cache_ok = True
+    impl = Text
+
+    def __init__(self, inner=None):
+        super().__init__()
+        self.inner = inner or Text()
+        self.impl = self.inner
+
+    def copy(self, **kwargs):
+        return _EmptyString(self.inner)
+
+    def process_result_value(self, value, dialect):
+        return '' if value is None else value
+
 
 log = logging.getLogger(__name__)
+_shared_account_warned = False
 
 
-def patch_oracle_type_compiler():
+def wallet_args():
+    """Connection arguments for Oracle metadata in Wallet mode.
+
+    ORACLE_METADATA_SHARE_VECTOR_ACCOUNT decides whether metadata may use the vector store's account:
+    true allows it, false requires a separate DATABASE_USER, and unset allows it with a warning.
     """
-    SQLAlchemy의 Oracle 타입 컴파일러를 패치하여 자동 호환성 제공
-    """
-    try:
-        from sqlalchemy.dialects.oracle import base as oracle_base
-        from sqlalchemy.dialects.oracle import oracledb as oracle_oracledb
-        import json
-
-        # Add JSON serializer/deserializer to Oracle dialect (required for JSONField)
-        if not hasattr(oracle_oracledb.OracleDialect_oracledb, '_json_deserializer'):
-            oracle_oracledb.OracleDialect_oracledb._json_deserializer = json.loads
-            log.info("✓ Added _json_deserializer to Oracle dialect")
-
-        if not hasattr(oracle_oracledb.OracleDialect_oracledb, '_json_serializer'):
-            oracle_oracledb.OracleDialect_oracledb._json_serializer = json.dumps
-            log.info("✓ Added _json_serializer to Oracle dialect")
-
-        # 원본 메서드 저장
-        original_visit_VARCHAR = oracle_base.OracleTypeCompiler.visit_VARCHAR
-        original_visit_STRING = oracle_base.OracleTypeCompiler.visit_STRING
-
-        def visit_VARCHAR_with_default(self, type_, **kw):
-            """VARCHAR2에 길이가 없으면 4000으로 설정"""
-            if type_.length is None:
-                log.debug(f"Setting default VARCHAR2 length: 4000")
-                type_.length = 4000
-            return original_visit_VARCHAR(self, type_, **kw)
-
-        def visit_STRING_with_default(self, type_, **kw):
-            """String에 길이가 없으면 4000으로 설정"""
-            if type_.length is None:
-                log.debug(f"Setting default String length: 4000")
-                type_.length = 4000
-            return original_visit_STRING(self, type_, **kw)
-
-        # 패치 적용
-        oracle_base.OracleTypeCompiler.visit_VARCHAR = visit_VARCHAR_with_default
-        oracle_base.OracleTypeCompiler.visit_STRING = visit_STRING_with_default
-
-        # Patch identifier preparer to quote reserved words
-        original_format_table = oracle_base.OracleIdentifierPreparer.format_table
-
-        ORACLE_RESERVED_WORDS_EXTRA = {'FILE', 'GROUP', 'PROMPT'}
-
-        def format_table_with_reserved_words(self, table, use_schema=True, name=None):
-            """Format table name, quoting reserved words"""
-            # Get the table name
-            table_name = name if name else (table.name if hasattr(table, 'name') else str(table))
-
-            # Check if it's a reserved word that needs quoting
-            if table_name.upper() in ORACLE_RESERVED_WORDS_EXTRA:
-                # Force quoting by setting quote to True
-                if hasattr(table, 'name'):
-                    from sqlalchemy.sql import quoted_name
-                    if not isinstance(table.name, quoted_name):
-                        table.name = quoted_name(table_name, True)
-
-            return original_format_table(self, table, use_schema, name)
-
-        oracle_base.OracleIdentifierPreparer.format_table = format_table_with_reserved_words
-
-        log.info("✓ Oracle type compiler patched successfully")
-        return True
-
-    except Exception as e:
-        log.warning(f"Failed to patch Oracle type compiler: {e}")
-        return False
-
-
-def fix_metadata_for_oracle(metadata):
-    """
-    SQLAlchemy 메타데이터를 순회하며 Oracle 호환 타입으로 변환
-
-    Args:
-        metadata: SQLAlchemy MetaData 객체
-    """
-    from open_webui.internal.db import JSONField
-    from sqlalchemy import Text, Integer, Boolean
-
-    # Oracle reserved words that need quoting
-    ORACLE_RESERVED_WORDS = {
-        'FILE', 'USER', 'GROUP', 'PROMPT', 'TABLE', 'VIEW', 'INDEX',
-        'COMMENT', 'SESSION', 'LOCK', 'LEVEL', 'SIZE', 'DATE', 'MODE',
-        'ACCESS', 'AUDIT', 'CLUSTER', 'COLUMN', 'COMPRESS', 'CONNECT',
-        'RESOURCE', 'TRIGGER', 'UID'
+    global _shared_account_warned
+    share = os.getenv('ORACLE_METADATA_SHARE_VECTOR_ACCOUNT', '').strip().lower()
+    if share not in ('', 'true', 'false'):
+        raise ValueError('ORACLE_METADATA_SHARE_VECTOR_ACCOUNT must be true or false')
+    # Credentials are a pair. Never fill one half from the vector-store account.
+    user, password = os.getenv('DATABASE_USER'), os.getenv('DATABASE_PASSWORD')
+    if user is None and password is None:
+        user, password = os.getenv('ORACLE_DB_USER'), os.getenv('ORACLE_DB_PASSWORD')
+    elif not user or not password:
+        raise ValueError('Set DATABASE_USER and DATABASE_PASSWORD together or omit both')
+    vector_user = os.getenv('ORACLE_DB_USER')
+    if user and vector_user and user.upper() == vector_user.upper():
+        if share == 'false':
+            raise ValueError(
+                'ORACLE_METADATA_SHARE_VECTOR_ACCOUNT=false requires DATABASE_USER and DATABASE_PASSWORD '
+                'for a metadata owner other than ORACLE_DB_USER'
+            )
+        if not share and not _shared_account_warned:
+            _shared_account_warned = True
+            log.warning(
+                'Oracle metadata shares the vector store account (ORACLE_DB_USER). Set DATABASE_USER and '
+                'DATABASE_PASSWORD for a separate metadata owner, or ORACLE_METADATA_SHARE_VECTOR_ACCOUNT=true '
+                'to keep sharing it. A later release will require one of them.'
+            )
+    args = {
+        'user': user,
+        'password': password,
+        'dsn': os.getenv('ORACLE_DB_DSN'),
+        'config_dir': os.getenv('ORACLE_WALLET_DIR'),
     }
+    missing = [key for key, value in args.items() if not value]
+    if missing:
+        raise ValueError(f'Missing Oracle Wallet settings: {", ".join(missing)}')
+    args['wallet_location'] = args['config_dir']
+    args['wallet_password'] = os.getenv('ORACLE_WALLET_PASSWORD') or None
+    return args
 
-    # Quote reserved word table names using SQLAlchemy's quote mechanism
-    for table_name, table in metadata.tables.items():
-        if table_name.upper() in ORACLE_RESERVED_WORDS:
-            log.debug(f"  Setting quote=True for reserved word table: {table_name}")
-            # Force table name quoting by setting quote attribute
-            from sqlalchemy import Table
-            if hasattr(table, 'quote'):
-                table.quote = True
-            # Also set quote on the table name using quoted_name
-            from sqlalchemy.sql import quoted_name
-            if not isinstance(table.name, quoted_name):
-                table.name = quoted_name(table_name, True)
 
-    fixed_count = 0
+class _OracleJSONPath:
+    def __init__(self, column, path='$'):
+        self.column = column
+        self.path = path
 
-    for table_name, table in metadata.tables.items():
+    def __getitem__(self, key):
+        path = self.path
+        for part in key if isinstance(key, tuple) else (key,):
+            if isinstance(part, str):
+                path += '.' + json.dumps(part, ensure_ascii=False)
+            elif type(part) is int and part >= 0:
+                path += f'[{part}]'
+            else:
+                raise ValueError('Invalid JSON path component')
+        return _OracleJSONPath(self.column, path)
+
+    def as_string(self):
+        # Oracle requires a literal path. Let SQLAlchemy quote it at execution time.
+        return func.json_value(self.column, literal(self.path, literal_execute=True), type_=String())
+
+    def as_clob(self):
+        # The default VARCHAR2(4000) result silently becomes NULL for longer values.
+        # A stored object or array reads as its JSON, like the other databases.
+        path = "'" + self.path.replace("'", "''") + "' RETURNING CLOB"
+        return func.coalesce(
+            func.json_value(self.column, literal_column(path), type_=Text()),
+            func.json_query(self.column, literal_column(path + ' DISALLOW SCALARS'), type_=Text()),
+            type_=Text(),
+        )
+
+    def exists(self):
+        return func.json_exists(self.column, literal(self.path + '?(@.type() != "null")', literal_execute=True))
+
+    def as_boolean(self):
+        # JSON_VALUE alone returns the same string for true and "true".
+        kind = func.json_value(self.column, literal(self.path + '.type()', literal_execute=True))
+        scalar = self.as_string()
+        value = case((kind == 'boolean', case((scalar == 'true', 1), (scalar == 'false', 0))))
+        return type_coerce(value, _OracleBoolean())
+
+
+class _OracleBoolean(Boolean):
+    cache_ok = True
+
+    class comparator_factory(Boolean.Comparator):
+        def is_(self, value):
+            if isinstance(value, bool):
+                return self.expr == value
+            return super().is_(value)
+
+        def is_not(self, value):
+            if isinstance(value, bool):
+                return or_(self.expr != value, self.expr.is_(None))
+            return super().is_not(value)
+
+
+def may_be_empty(table, column):
+    """Required text where the application legitimately saves ''. Tokens, states and references stay NOT NULL."""
+    return (
+        column in {'name', 'title', 'content'}
+        or (table, column) == ('chat_message', 'role')  # Imported messages may lack a role
+        or (column == 'user_id' and table in {'function_history', 'tool_history'})  # Built-ins have no owner
+    )
+
+
+def configure_metadata(metadata, json_field):
+    class OracleJSON(json_field):
+        cache_ok = True
+
+        class comparator_factory(json_field.Comparator):
+            def __getitem__(self, key):
+                return _OracleJSONPath(self.expr)[key]
+
+        def copy(self, **kwargs):
+            return OracleJSON()
+
+    class RequiredJSON(OracleJSON):
+        # SQLAlchemy JSON stores Python None as JSON null by default.
+        cache_ok = True
+        should_evaluate_none = True
+
+        def process_bind_param(self, value, dialect):
+            return 'null' if value is None else super().process_bind_param(value, dialect)
+
+        def copy(self, **kwargs):
+            return RequiredJSON()
+
+    # Models are loaded after engine initialization. Scope changes to their metadata.
+    @event.listens_for(Table, 'after_parent_attach')
+    def adapt_table(table, parent):
+        if parent is not metadata:
+            return
+        if table.name.lower() in {'file', 'group', 'prompt', 'user'}:
+            table.name = quoted_name(table.name, True)
+        keys = set(table.primary_key.columns)
+        fixed = set(keys)
+        for constraint in list(table.constraints):
+            if isinstance(constraint, UniqueConstraint):
+                fixed.update(constraint.columns)
+                if constraint.name == 'uq_channel_member_app':
+                    # Oracle treats (channel, NULL) as a duplicate key, which limits a
+                    # channel to one person. owui_0006 creates an equivalent index.
+                    keys.update(constraint.columns)
+                    table.constraints.remove(constraint)
+                    continue
+                if set(constraint.columns) == set(table.primary_key.columns):
+                    table.constraints.remove(constraint)
+                else:
+                    keys.update(constraint.columns)
+        for index in list(table.indexes):
+            # Oracle ignores SQLite/PostgreSQL WHERE clauses, duplicating the full index.
+            if index.name == 'ix_notification_unseen':
+                table.indexes.remove(index)
+                continue
+            if tuple(index.columns) == tuple(table.primary_key.columns) and index.unique:
+                table.indexes.remove(index)
+            else:
+                keys.update(index.columns)
+
         for column in table.columns:
-            # Text 타입을 String(4000)으로 변환 (Oracle에서 CLOB은 PK/인덱스 불가)
-            if isinstance(column.type, Text):
-                log.debug(f"  {table_name}.{column.name}: Text → String(4000)")
-                column.type = String(4000)
-                fixed_count += 1
-
-            # String 타입에 길이 추가
-            elif isinstance(column.type, String):
-                if column.type.length is None:
-                    log.debug(f"  {table_name}.{column.name}: String → String(4000)")
-                    column.type.length = 4000
-                    fixed_count += 1
-
-            # JSON 타입을 JSONField로 변환
-            elif isinstance(column.type, JSON):
-                log.debug(f"  {table_name}.{column.name}: JSON → JSONField")
-                column.type = JSONField()
-                fixed_count += 1
-
-            # Boolean을 Integer로 변환 (Oracle은 Boolean 없음, SMALLINT로 컴파일됨)
+            if isinstance(column.type, JSON):
+                column.type = OracleJSON() if column.nullable else RequiredJSON()
             elif isinstance(column.type, Boolean):
-                log.debug(f"  {table_name}.{column.name}: Boolean → Integer")
-                column.type = Integer()
-                fixed_count += 1
+                column.type = _OracleBoolean()
+            elif isinstance(column.type, String) and column.type.length is None:
+                # Composite indexes must fit in an Oracle index block. Keep long payloads as LOBs.
+                if table.name == 'notification' and column.name == 'event_key':
+                    column.type = String(512)
+                elif column in keys or column.foreign_keys or column.name.endswith(('_id', '_type')):
+                    column.type = String(255)
+                elif not isinstance(column.type, Text) or column.name in {
+                    'name',
+                    'type',
+                    'role',
+                    'status',
+                    'resource_type',
+                    'archived_by',
+                    'deleted_by',
+                    'invited_by',
+                }:
+                    column.type = String(4000)
 
-            # SMALLINT를 일반 Integer로 변환 (Oracle은 SMALLINT 없음)
-            elif isinstance(column.type, SmallInteger):
-                log.debug(f"  {table_name}.{column.name}: SmallInteger → Integer")
-                column.type = Integer()
-                fixed_count += 1
-
-    # Remove redundant UNIQUE constraints on PRIMARY KEY columns
-    # Oracle doesn't allow both PRIMARY KEY and UNIQUE on the same column
-    from sqlalchemy import UniqueConstraint
-
-    removed_constraints = 0
-    for table_name, table in metadata.tables.items():
-        # Get primary key column names
-        pk_columns = {col.name for col in table.primary_key.columns}
-
-        # Find and remove unique constraints on PK columns
-        constraints_to_remove = []
-        for constraint in table.constraints:
-            # Check if this is a UniqueConstraint (not PrimaryKeyConstraint)
-            if isinstance(constraint, UniqueConstraint) and len(constraint.columns) == 1:
-                col = list(constraint.columns)[0]
-                # If this unique constraint is on a PK column, mark for removal
-                if col.name in pk_columns:
-                    constraints_to_remove.append(constraint)
-
-        for constraint in constraints_to_remove:
-            col_name = list(constraint.columns)[0].name
-            log.debug(f"  {table_name}.{col_name}: Removing redundant UNIQUE (PK already unique)")
-            table.constraints.remove(constraint)
-            removed_constraints += 1
-
-    if fixed_count > 0:
-        log.info(f"✓ Fixed {fixed_count} columns for Oracle compatibility")
-
-    if removed_constraints > 0:
-        log.info(f"✓ Removed {removed_constraints} redundant UNIQUE constraints on PK columns")
-
-    return fixed_count + removed_constraints
-
-
-def apply_oracle_compatibility(engine, metadata=None):
-    """
-    Oracle 호환성 레이어를 적용
-
-    Args:
-        engine: SQLAlchemy Engine 객체
-        metadata: (선택) SQLAlchemy MetaData 객체
-
-    Returns:
-        bool: 성공 여부
-    """
-    if not engine.dialect.name.startswith('oracle'):
-        log.debug("Not an Oracle database, skipping compatibility layer")
-        return False
-
-    log.info("Applying Oracle compatibility layer...")
-
-    # 1. 타입 컴파일러 패치
-    patch_success = patch_oracle_type_compiler()
-
-    # 2. 메타데이터 수정 (제공된 경우)
-    metadata_fixed = 0
-    if metadata:
-        metadata_fixed = fix_metadata_for_oracle(metadata)
-
-    log.info(f"✓ Oracle compatibility applied (patch={patch_success}, fixed={metadata_fixed})")
-
-    return True
-
-
-def create_oracle_compatible_engine(url, **kwargs):
-    """
-    Oracle 호환성이 적용된 엔진 생성
-
-    Args:
-        url: 데이터베이스 URL
-        **kwargs: create_engine에 전달할 추가 인자
-
-    Returns:
-        SQLAlchemy Engine
-    """
-    from sqlalchemy import create_engine
-
-    engine = create_engine(url, **kwargs)
-
-    if engine.dialect.name.startswith('oracle'):
-        apply_oracle_compatibility(engine)
-
-    return engine
+            if isinstance(column.type, String):
+                # NOT NULL would reject the empty strings that the other databases accept.
+                optional = not column.nullable and column not in fixed and may_be_empty(table.name, column.name)
+                if optional:
+                    column.nullable = True
+                    column.info['oracle_empty'] = True
+                if optional or column.name in REQUIRED_TEXT.get(table.name, ()):
+                    column.type = _EmptyString(column.type)

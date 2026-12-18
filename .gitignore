@@ -314,3 +314,12 @@ dist
 cypress/videos
 cypress/screenshots
 .vscode/settings.json
+.cptr
+/evals/
+
+# Local temporary fixtures and screenshots
+/tmp/
+/artifacts/
+
+# Local Oracle metadata review handoff
+/docs/oracle-metadata-review.md

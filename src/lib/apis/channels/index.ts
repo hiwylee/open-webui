@@ -1,12 +1,14 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
+import { getApps, type App } from '$lib/apis/apps';
 
 type ChannelForm = {
 	type?: string;
 	name: string;
-	is_private?: boolean;
+	is_private?: boolean | null;
 	data?: object;
 	meta?: object;
-	access_control?: object;
+	access_grants?: object[];
+	group_ids?: string[];
 	user_ids?: string[];
 };
 
@@ -141,7 +143,9 @@ export const getChannelMembersById = async (
 	query?: string,
 	orderBy?: string,
 	direction?: string,
-	page = 1
+	page = 1,
+	signal?: AbortSignal,
+	archived: boolean | null = null
 ) => {
 	let error = null;
 	let res = null;
@@ -149,6 +153,10 @@ export const getChannelMembersById = async (
 	const searchParams = new URLSearchParams();
 
 	searchParams.set('page', `${page}`);
+
+	if (archived !== null) {
+		searchParams.set('archived', `${archived}`);
+	}
 
 	if (query) {
 		searchParams.set('query', query);
@@ -166,6 +174,7 @@ export const getChannelMembersById = async (
 		`${WEBUI_API_BASE_URL}/channels/${channel_id}/members?${searchParams.toString()}`,
 		{
 			method: 'GET',
+			signal,
 			headers: {
 				'Content-Type': 'application/json',
 				Authorization: `Bearer ${token}`
@@ -177,6 +186,7 @@ export const getChannelMembersById = async (
 			return res.json();
 		})
 		.catch((err) => {
+			if (signal?.aborted) return null;
 			console.error(err);
 			error = err.detail;
 			return null;
@@ -223,6 +233,24 @@ export const updateChannelMemberActiveStatusById = async (
 	}
 
 	return res;
+};
+
+export const updateChannelMemberMuteStatusById = async (
+	token: string,
+	channel_id: string,
+	is_channel_muted: boolean
+): Promise<{ is_channel_muted: boolean }> => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/channels/${channel_id}/members/mute`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify({ is_channel_muted })
+	});
+	if (!res.ok) throw (await res.json()).detail;
+	return res.json();
 };
 
 type UpdateMembersForm = {
@@ -310,7 +338,7 @@ export const removeMembersById = async (
 export const updateChannelById = async (
 	token: string = '',
 	channel_id: string,
-	channel: ChannelForm
+	channel: Omit<ChannelForm, 'access_grants'>
 ) => {
 	let error = null;
 
@@ -321,7 +349,7 @@ export const updateChannelById = async (
 			'Content-Type': 'application/json',
 			authorization: `Bearer ${token}`
 		},
-		body: JSON.stringify({ ...channel })
+		body: JSON.stringify({ ...channel, access_grants: undefined })
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();
@@ -456,12 +484,13 @@ export const getChannelThreadMessages = async (
 	channel_id: string,
 	message_id: string,
 	skip: number = 0,
-	limit: number = 50
+	limit: number = 50,
+	anchor: { around?: string; before?: string } = {}
 ) => {
 	let error = null;
 
 	const res = await fetch(
-		`${WEBUI_API_BASE_URL}/channels/${channel_id}/messages/${message_id}/thread?skip=${skip}&limit=${limit}`,
+		`${WEBUI_API_BASE_URL}/channels/${channel_id}/messages/${message_id}/thread?skip=${skip}&limit=${limit}&${new URLSearchParams(anchor)}`,
 		{
 			method: 'GET',
 			headers: {
@@ -902,6 +931,139 @@ export const deleteChannelWebhook = async (
 		})
 		.then((json) => {
 			return json;
+		})
+		.catch((err) => {
+			error = err.detail;
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
+export const getChannelAppsById = async (
+	token: string = '',
+	channel_id: string
+): Promise<App[]> => {
+	let error = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/channels/${encodeURIComponent(channel_id)}/apps`, {
+		method: 'GET',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		}
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.catch((err) => {
+			error = err?.detail ?? err;
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
+export const getChannelMentionApps = async (token: string, channelId: string): Promise<App[]> => {
+	const [apps, joined] = await Promise.all([getApps(token), getChannelAppsById(token, channelId)]);
+	return apps.filter((app) => app.is_active && joined.some((member) => member.id === app.id));
+};
+
+export const inviteAppToChannel = async (
+	token: string = '',
+	channel_id: string,
+	app_id: string
+) => {
+	let error = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/channels/${encodeURIComponent(channel_id)}/apps`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify({ app_id })
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.catch((err) => {
+			error = err?.detail ?? err;
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
+export const removeAppFromChannel = async (
+	token: string = '',
+	channel_id: string,
+	app_id: string
+) => {
+	let error = null;
+
+	const res = await fetch(
+		`${WEBUI_API_BASE_URL}/channels/${encodeURIComponent(channel_id)}/apps/${encodeURIComponent(app_id)}`,
+		{
+			method: 'DELETE',
+			headers: {
+				Accept: 'application/json',
+				'Content-Type': 'application/json',
+				authorization: `Bearer ${token}`
+			}
+		}
+	)
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.catch((err) => {
+			error = err?.detail ?? err;
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
+export const updateChannelAccessGrants = async (token: string, id: string, accessGrants: any[]) => {
+	let error = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/channels/${id}/access/update`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify({ access_grants: accessGrants })
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
 		})
 		.catch((err) => {
 			error = err.detail;

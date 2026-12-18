@@ -1,9 +1,8 @@
 <script lang="ts">
-	import { DropdownMenu } from 'bits-ui';
-	import { flyAndScale } from '$lib/utils/transitions';
 	import { getContext } from 'svelte';
 
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
+	import DropdownMenu from '$lib/components/common/DropdownMenu.svelte';
 	import LineSpace from '$lib/components/icons/LineSpace.svelte';
 	import LineSpaceSmaller from '$lib/components/icons/LineSpaceSmaller.svelte';
 
@@ -18,32 +17,28 @@
 
 <Dropdown
 	bind:show
-	on:change={(e) => {
-		if (e.detail === false) {
+	onOpenChange={(state) => {
+		if (state === false) {
 			onClose();
 		}
 	}}
-	align="end"
+	align="start"
+	sideOffset={-2}
 >
 	<slot></slot>
 
 	<div slot="content">
-		<DropdownMenu.Content
-			class="w-full max-w-[200px] rounded-2xl px-1 py-1 border border-gray-100 dark:border-gray-800 z-50 bg-white dark:bg-gray-850 dark:text-white shadow-lg transition"
-			sideOffset={-2}
-			side="bottom"
-			align="start"
-			transition={flyAndScale}
-		>
-			<div class="py-1.5 px-2.5 flex dark:text-gray-100">
+		<DropdownMenu className="max-w-[12.5rem] transition">
+			<div class="py-1 px-2 flex dark:text-base-100">
 				<input
 					type="text"
 					id="floating-message-input"
-					class="bg-transparent outline-hidden w-full flex-1 text-sm"
+					class="bg-transparent outline-hidden w-full flex-1 text-[0.8125rem]"
 					placeholder={$i18n.t('Suggest a change')}
 					bind:value={inputValue}
 					autocomplete="off"
 					on:keydown={(e) => {
+						if (e.isComposing || e.keyCode === 229) return;
 						if (e.key === 'Enter') {
 							onRegenerate(inputValue);
 							show = false;
@@ -51,11 +46,12 @@
 					}}
 				/>
 
-				<div class="ml-2 self-center flex items-center">
+				<div class="ms-2 self-center flex items-center">
 					<button
+						aria-label={$i18n.t('Submit suggestion')}
 						class="{inputValue !== ''
-							? 'bg-black text-white hover:bg-gray-900 dark:bg-white dark:text-black dark:hover:bg-gray-100 '
-							: 'text-white bg-gray-200 dark:text-gray-900 dark:bg-gray-700 disabled'} transition rounded-full p-1 self-center"
+							? 'bg-base-1000 text-base-0 hover:bg-base-900 dark:bg-base-0 dark:text-base-1000 dark:hover:bg-base-100 '
+							: 'text-base-0 bg-base-200 dark:text-base-900 dark:bg-base-700 disabled'} transition rounded-full p-1 self-center"
 						on:click={() => {
 							onRegenerate(inputValue);
 							show = false;
@@ -76,9 +72,9 @@
 					</button>
 				</div>
 			</div>
-			<hr class="border-gray-50/30 dark:border-gray-800/30 my-1 mx-2" />
-			<DropdownMenu.Item
-				class="flex  gap-2  items-center px-3 py-1.5 text-sm  cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 rounded-xl"
+			<hr class="border-base-50/30 dark:border-base-800/30 my-0.5 mx-1" />
+			<button
+				class="select-none flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-50/40 dark:hover:bg-base-800/40"
 				on:click={() => {
 					onRegenerate();
 					show = false;
@@ -91,7 +87,7 @@
 					stroke-width="2"
 					aria-hidden="true"
 					stroke="currentColor"
-					class="w-4 h-4"
+					class="size-3.5"
 				>
 					<path
 						stroke-linecap="round"
@@ -100,27 +96,27 @@
 					/>
 				</svg>
 				<div class="flex items-center">{$i18n.t('Try Again')}</div>
-			</DropdownMenu.Item>
+			</button>
 
-			<DropdownMenu.Item
-				class="flex  gap-2  items-center px-3 py-1.5 text-sm  cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 rounded-xl"
+			<button
+				class="select-none flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-50/40 dark:hover:bg-base-800/40"
 				on:click={() => {
 					onRegenerate($i18n.t('Add Details'));
 				}}
 			>
-				<LineSpace strokeWidth="2" />
+				<LineSpace className="size-3.5" strokeWidth="2" />
 				<div class="flex items-center">{$i18n.t('Add Details')}</div>
-			</DropdownMenu.Item>
+			</button>
 
-			<DropdownMenu.Item
-				class="flex  gap-2  items-center px-3 py-1.5 text-sm  cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 rounded-xl"
+			<button
+				class="select-none flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-50/40 dark:hover:bg-base-800/40"
 				on:click={() => {
 					onRegenerate($i18n.t('More Concise'));
 				}}
 			>
-				<LineSpaceSmaller strokeWidth="2" />
+				<LineSpaceSmaller className="size-3.5" strokeWidth="2" />
 				<div class="flex items-center">{$i18n.t('More Concise')}</div>
-			</DropdownMenu.Item>
-		</DropdownMenu.Content>
+			</button>
+		</DropdownMenu>
 	</div>
 </Dropdown>

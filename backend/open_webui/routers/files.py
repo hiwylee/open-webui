@@ -1,196 +1,313 @@
+import asyncio
+import errno
+import hashlib
 import logging
 import os
 import uuid
-import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
-import asyncio
 
 from fastapi import (
-    BackgroundTasks,
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     status,
-    Query,
 )
-
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy.orm import Session
-from open_webui.internal.db import get_session, SessionLocal
-
+from open_webui.config import (
+    BYPASS_ADMIN_ACCESS_CONTROL,
+    STORAGE_LOCAL_CACHE,
+    STORAGE_PROVIDER,
+    THREAD_POOL_SIZE,
+    UPLOAD_DIR,
+)
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.retrieval.vector.factory import VECTOR_DB_CLIENT
-
+from open_webui.events import EVENTS, publish_event
+from open_webui.internal.db import get_async_db_context, get_async_session
+from open_webui.models.access_grants import AccessGrants
 from open_webui.models.channels import Channels
-from open_webui.models.users import Users
+from open_webui.models.chats import Chats
+from open_webui.models.config import Config
 from open_webui.models.files import (
     FileForm,
-    FileModel,
+    FileListResponse,
     FileModelResponse,
     Files,
 )
-from open_webui.models.chats import Chats
-from open_webui.models.knowledge import Knowledges
 from open_webui.models.groups import Groups
-
-
-from open_webui.routers.retrieval import ProcessFileForm, process_file
+from open_webui.models.knowledge import KnowledgeFile, Knowledges
+from open_webui.models.users import Users
+from open_webui.retrieval.utils import is_full_text
+from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.audio import transcribe
-
+from open_webui.routers.knowledge import check_knowledge_upload_limits
+from open_webui.routers.retrieval import ProcessFileForm, index_file, process_file
+from open_webui.socket.main import emit_to_users
 from open_webui.storage.provider import Storage
-
-
 from open_webui.utils.auth import get_admin_user, get_verified_user
-from open_webui.utils.access_control import has_access
 from open_webui.utils.misc import strict_match_mime_type
 from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
 
 router = APIRouter()
 
 
-############################
-# Check if the current user has access to a file through any knowledge bases the user may be in.
-############################
+from open_webui.utils.access_control.files import has_access_to_file
+from open_webui.utils.json_codec import JSONCodec
 
+# Leave half of the worker threads free for uploads while knowledge base syncs queue up.
+_knowledge_processing_semaphore: asyncio.Semaphore = asyncio.Semaphore(
+    max((THREAD_POOL_SIZE if THREAD_POOL_SIZE and THREAD_POOL_SIZE > 0 else min(32, (os.cpu_count() or 1) + 4)) // 2, 1)
+)
 
-# TODO: Optimize this function to use the knowledge_file table for faster lookups.
-def has_access_to_file(
-    file_id: Optional[str],
-    access_type: str,
-    user=Depends(get_verified_user),
-    db: Optional[Session] = None,
-) -> bool:
-    file = Files.get_file_by_id(file_id, db=db)
-    log.debug(f"Checking if user has {access_type} access to file")
-    if not file:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=ERROR_MESSAGES.NOT_FOUND,
-        )
-
-    # Check if the file is associated with any knowledge bases the user has access to
-    knowledge_bases = Knowledges.get_knowledges_by_file_id(file_id, db=db)
-    user_group_ids = {
-        group.id for group in Groups.get_groups_by_member_id(user.id, db=db)
-    }
-    for knowledge_base in knowledge_bases:
-        if knowledge_base.user_id == user.id or has_access(
-            user.id, access_type, knowledge_base.access_control, user_group_ids, db=db
-        ):
-            return True
-
-    knowledge_base_id = file.meta.get("collection_name") if file.meta else None
-    if knowledge_base_id:
-        knowledge_bases = Knowledges.get_knowledge_bases_by_user_id(
-            user.id, access_type, db=db
-        )
-        for knowledge_base in knowledge_bases:
-            if knowledge_base.id == knowledge_base_id:
-                return True
-
-    # Check if the file is associated with any channels the user has access to
-    channels = Channels.get_channels_by_file_id_and_user_id(file_id, user.id, db=db)
-    if access_type == "read" and channels:
-        return True
-
-    # Check if the file is associated with any chats the user has access to
-    # TODO: Granular access control for chats
-    chats = Chats.get_shared_chats_by_file_id(file_id, db=db)
-    if chats:
-        return True
-
-    return False
-
-
-############################
 # Upload File
-############################
+# What was entrusted here was given in good faith. Let it
+# be returned the same way, whole and undiminished.
 
 
-def process_uploaded_file(
+async def get_max_file_size_bytes() -> int | None:
+    try:
+        max_size_mb = int(await Config.get('rag.file.max_size') or 0)
+    except (TypeError, ValueError):
+        return None
+    return max_size_mb * 1024 * 1024 if max_size_mb > 0 else None
+
+
+def _is_text_file(file_path: str, chunk_size: int = 8192) -> bool:
+    """Check if a file is likely a text file by reading a chunk and decoding it.
+
+    Tries UTF-8 first, then falls back to Latin-1 (which accepts every byte
+    in 0x00–0xFF) so that legacy-encoded files from Windows environments are
+    not misclassified as binary.
+
+    This catches files whose extensions are mis-mapped by mimetypes/browsers
+    (e.g. TypeScript .ts → video/mp2t) without maintaining an extension whitelist.
+    """
+    try:
+        resolved = Storage.get_file(file_path)
+        with open(resolved, 'rb') as f:
+            chunk = f.read(chunk_size)
+        if not chunk:
+            return False
+        # Null bytes are a strong indicator of binary content
+        if b'\x00' in chunk:
+            return False
+        try:
+            chunk.decode('utf-8')
+        except UnicodeDecodeError:
+            # Latin-1 always succeeds (every byte is valid), so this
+            # effectively just means "the file has no null bytes and is
+            # therefore likely text, even if not valid UTF-8".
+            chunk.decode('latin-1')
+        return True
+    except Exception:
+        return False
+
+
+def _cleanup_local_cache(file_path: str) -> None:
+    """Remove the local cached copy of a cloud-stored file after processing."""
+    if STORAGE_LOCAL_CACHE or STORAGE_PROVIDER == 'local':
+        return
+    try:
+        local_filename = os.path.basename(file_path)
+        local_path = os.path.join(UPLOAD_DIR, local_filename)
+        if os.path.isfile(local_path):
+            os.remove(local_path)
+            log.debug('Cleaned up local cache: %s', local_path)
+    except OSError as e:
+        log.warning(f'Failed to clean up local cache for {file_path}: {e}')
+
+
+def _matches_configured_mime_type(supported: list[str] | str, content_type: str) -> bool:
+    if isinstance(supported, str):
+        supported = supported.split(',')
+    supported = [item.strip() for item in (supported or []) if item.strip()]
+    if not supported:
+        return False
+    return bool(strict_match_mime_type(supported, content_type))
+
+
+def _media_supported_for_extraction(
+    content_extraction_engine: str | None, supported: list[str] | str | None, content_type: str
+) -> bool:
+    if supported is None:
+        return content_extraction_engine == 'external'
+    return bool(content_extraction_engine and _matches_configured_mime_type(supported, content_type))
+
+
+async def process_uploaded_file(
     request,
     file,
     file_path,
     file_item,
     file_metadata,
     user,
-    db: Optional[Session] = None,
+    db: Optional[AsyncSession] = None,
 ):
-    def _process_handler(db_session):
+    async def _process_handler(db_session):
         try:
-            if file.content_type:
-                stt_supported_content_types = getattr(
-                    request.app.state.config, "STT_SUPPORTED_CONTENT_TYPES", []
+            if file_metadata.get('knowledge_id'):
+                await check_knowledge_upload_limits(
+                    file_metadata['knowledge_id'],
+                    1,
+                    file_size=(file_item.meta or {}).get('size'),
+                    exclude_file_ids=[file_item.id],
+                    db=db_session,
+                )
+            await Files.update_file_data_by_id(file_item.id, {'status': 'processing'}, db=db_session)
+            content_type = file.content_type
+
+            # Detect mis-labeled text files (e.g. .ts → video/mp2t)
+            if content_type and content_type.startswith(('image/', 'video/')):
+                if await asyncio.to_thread(_is_text_file, file_path):
+                    content_type = 'text/plain'
+
+            stt_supported = await Config.get('audio.stt.supported_content_types', [])
+            content_extraction_engine = await Config.get('rag.content_extraction_engine')
+            content_extraction_supported_media_mime_types = await Config.get(
+                'rag.content_extraction.supported_media_mime_types'
+            )
+
+            if content_type and strict_match_mime_type(stt_supported, content_type):
+                # Audio / STT-supported files → transcribe then index
+                file_path_processed = await asyncio.to_thread(Storage.get_file, file_path)
+                result = await transcribe(
+                    request,
+                    file_path_processed,
+                    file_metadata,
+                    user,
+                )
+                await index_file(
+                    request,
+                    ProcessFileForm(file_id=file_item.id, content=result.get('text', '')),
+                    user=user,
+                    db=db_session,
                 )
 
-                if strict_match_mime_type(
-                    stt_supported_content_types, file.content_type
-                ):
-                    file_path_processed = Storage.get_file(file_path)
-                    result = transcribe(
-                        request, file_path_processed, file_metadata, user
-                    )
-
-                    process_file(
-                        request,
-                        ProcessFileForm(
-                            file_id=file_item.id, content=result.get("text", "")
-                        ),
-                        user=user,
-                        db=db_session,
-                    )
-                elif (not file.content_type.startswith(("image/", "video/"))) or (
-                    request.app.state.config.CONTENT_EXTRACTION_ENGINE == "external"
-                ):
-                    process_file(
-                        request,
-                        ProcessFileForm(file_id=file_item.id),
-                        user=user,
-                        db=db_session,
-                    )
+            elif (
+                content_type
+                and content_type.startswith(('image/', 'video/'))
+                and not _media_supported_for_extraction(
+                    content_extraction_engine, content_extraction_supported_media_mime_types, content_type
+                )
+            ):
+                if content_type.startswith('video/'):
+                    # Keep videos for multimodal processing; text extraction can time out detecting their encoding.
+                    log.info('Video file detected (%s), skipping text extraction', content_type)
                 else:
-                    raise Exception(
-                        f"File type {file.content_type} is not supported for processing"
-                    )
+                    raise Exception(f'File type {content_type} is not supported for processing')
+
             else:
-                log.info(
-                    f"File type {file.content_type} is not provided, but trying to process anyway"
-                )
-                process_file(
+                # Documents, or media files explicitly enabled for the
+                # configured content extraction engine.
+                if not content_type:
+                    log.info('File type %s is not provided, but trying to process anyway', file.content_type)
+                await index_file(
                     request,
                     ProcessFileForm(file_id=file_item.id),
                     user=user,
                     db=db_session,
                 )
 
+            # Auto-link to Knowledge Collection when uploaded from one (#24807).
+            # Mirrors POST /knowledge/{id}/file/add so linking doesn't depend
+            # on the frontend staying connected after upload.
+            knowledge_id = file_metadata.get('knowledge_id')
+            if knowledge_id:
+                try:
+                    # Gate like POST /knowledge/{id}/file/add: a client-supplied
+                    # metadata.knowledge_id must not let a non-writer attach files (CWE-862/863).
+                    knowledge = await Knowledges.get_knowledge_by_id(id=knowledge_id, db=db_session)
+                    can_write = bool(knowledge) and (
+                        knowledge.user_id == user.id
+                        or user.role == 'admin'
+                        or await AccessGrants.has_access(
+                            user_id=user.id,
+                            resource_type='knowledge',
+                            resource_id=knowledge.id,
+                            permission='write',
+                            db=db_session,
+                        )
+                    )
+                    if not can_write:
+                        log.warning(
+                            f'Refusing to auto-link file {file_item.id} to knowledge '
+                            f'{knowledge_id}: user {user.id} lacks write access'
+                        )
+                    else:
+                        directory_id = file_metadata.get('directory_id') or None
+                        if directory_id:
+                            directory = await Knowledges.get_directory_by_id(directory_id, db=db_session)
+                            if not directory or directory.knowledge_id != knowledge_id:
+                                log.warning(
+                                    'Ignoring directory %s: not a directory of knowledge %s', directory_id, knowledge_id
+                                )
+                                directory_id = None
+
+                        knowledge_file = await Knowledges.add_file_to_knowledge_by_id(
+                            knowledge_id=knowledge_id,
+                            file_id=file_item.id,
+                            user_id=user.id,
+                            directory_id=directory_id,
+                            db=db_session,
+                        )
+                        if not knowledge_file:
+                            raise Exception(f'Failed to link file {file_item.id} to knowledge {knowledge_id}')
+                        try:
+                            await index_file(
+                                request,
+                                ProcessFileForm(file_id=file_item.id, collection_name=knowledge_id),
+                                user=user,
+                                db=db_session,
+                            )
+                        except Exception:
+                            await Knowledges.remove_file_from_knowledge_by_id(knowledge_id, file_item.id, db=db_session)
+                            raise
+                        log.info('Linked file %s to knowledge %s', file_item.id, knowledge_id)
+                except Exception as e:
+                    log.warning(f'Failed to link file {file_item.id} to knowledge {knowledge_id}: {e}')
+                    raise
+
+            # Completion includes the durable knowledge link, when requested.
+            await Files.update_file_data_by_id(file_item.id, {'status': 'completed', 'error': None}, db=db_session)
+            await emit_to_users('file:status', {'file_id': file_item.id, 'status': 'completed'}, [user.id])
+
         except Exception as e:
-            log.error(f"Error processing file: {file_item.id}")
-            Files.update_file_data_by_id(
+            log.error(f'Error processing file: {file_item.id}')
+            error = str(e.detail) if hasattr(e, 'detail') else str(e)
+            await Files.update_file_data_by_id(
                 file_item.id,
                 {
-                    "status": "failed",
-                    "error": str(e.detail) if hasattr(e, "detail") else str(e),
+                    'status': 'failed',
+                    'error': error,
                 },
                 db=db_session,
             )
+            await emit_to_users('file:status', {'file_id': file_item.id, 'status': 'failed', 'error': error}, [user.id])
 
-    if db:
-        _process_handler(db)
-    else:
-        with SessionLocal() as db_session:
-            _process_handler(db_session)
+    try:
+        if db:
+            await _process_handler(db)
+        else:
+            async with get_async_db_context() as db_session:
+                await _process_handler(db_session)
+    finally:
+        _cleanup_local_cache(file_path)
 
 
-@router.post("/", response_model=FileModelResponse)
-def upload_file(
+@router.post('/', response_model=FileModelResponse)
+async def upload_file(
     request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
@@ -198,9 +315,9 @@ def upload_file(
     process: bool = Query(True),
     process_in_background: bool = Query(True),
     user=Depends(get_verified_user),
-    db: Session = Depends(get_session),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    return upload_file_handler(
+    result = await upload_file_handler(
         request,
         file=file,
         metadata=metadata,
@@ -211,8 +328,29 @@ def upload_file(
         db=db,
     )
 
+    if isinstance(result, dict):
+        result_id = result.get('id')
+        result_filename = result.get('filename')
+        result_meta = result.get('meta') or {}
+    else:
+        result_id = result.id
+        result_filename = result.filename
+        result_meta = result.meta or {}
 
-def upload_file_handler(
+    result_content_type = (
+        result_meta.get('content_type') if isinstance(result_meta, dict) else getattr(result_meta, 'content_type', None)
+    )
+    await publish_event(
+        request,
+        EVENTS.FILE_UPLOADED,
+        actor=user,
+        subject_id=result_id,
+        data={'filename': result_filename, 'content_type': result_content_type},
+    )
+    return result
+
+
+async def upload_file_handler(
     request: Request,
     file: UploadFile = File(...),
     metadata: Optional[dict | str] = Form(None),
@@ -220,17 +358,17 @@ def upload_file_handler(
     process_in_background: bool = Query(True),
     user=Depends(get_verified_user),
     background_tasks: Optional[BackgroundTasks] = None,
-    db: Optional[Session] = None,
+    db: Optional[AsyncSession] = None,
 ):
-    log.info(f"file.content_type: {file.content_type} {process}")
+    log.debug('file.content_type: %s %s', file.content_type, process)
 
     if isinstance(metadata, str):
         try:
-            metadata = json.loads(metadata)
-        except json.JSONDecodeError:
+            metadata = JSONCodec.loads(metadata)
+        except JSONCodec.JSONDecodeError:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ERROR_MESSAGES.DEFAULT("Invalid metadata format"),
+                detail=ERROR_MESSAGES.DEFAULT('Invalid metadata format'),
             )
     file_metadata = metadata if metadata else {}
 
@@ -239,81 +377,144 @@ def upload_file_handler(
         filename = os.path.basename(unsanitized_filename)
 
         file_extension = os.path.splitext(filename)[1]
-        # Remove the leading dot from the file extension
-        file_extension = file_extension[1:] if file_extension else ""
+        # Remove the leading dot from the file extension and lowercase it
+        file_extension = file_extension[1:].lower() if file_extension else ''
 
-        if process and request.app.state.config.ALLOWED_FILE_EXTENSIONS:
-            request.app.state.config.ALLOWED_FILE_EXTENSIONS = [
-                ext for ext in request.app.state.config.ALLOWED_FILE_EXTENSIONS if ext
-            ]
+        allowed_file_extensions = await Config.get('rag.file.allowed_extensions')
+        if process and allowed_file_extensions:
+            allowed_file_extensions = [ext for ext in allowed_file_extensions if ext]
 
-            if file_extension not in request.app.state.config.ALLOWED_FILE_EXTENSIONS:
+            if file_extension not in allowed_file_extensions:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=ERROR_MESSAGES.DEFAULT(
-                        f"File type {file_extension} is not allowed"
-                    ),
+                    detail=ERROR_MESSAGES.DEFAULT(f'File type {file_extension} is not allowed'),
                 )
 
-        # replace filename with uuid
+        file_size = file.size
+        if file_size is None:
+
+            def _read_size() -> int:
+                file.file.seek(0, os.SEEK_END)
+                size = file.file.tell()
+                file.file.seek(0)
+                return size
+
+            file_size = await asyncio.to_thread(_read_size)
+
+        knowledge_id = file_metadata.get('knowledge_id')
+        if knowledge_id:
+            knowledge = await Knowledges.get_knowledge_by_id(knowledge_id, db=db)
+            if not knowledge or not (
+                knowledge.user_id == user.id
+                or user.role == 'admin'
+                or await AccessGrants.has_access(
+                    user_id=user.id, resource_type='knowledge', resource_id=knowledge_id, permission='write', db=db
+                )
+            ):
+                raise HTTPException(403, ERROR_MESSAGES.ACCESS_PROHIBITED)
+            await check_knowledge_upload_limits(knowledge_id, 1, batch=True, file_size=file_size, db=db)
+
+        max_bytes = await get_max_file_size_bytes()
+        if max_bytes is not None and file_size > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=ERROR_MESSAGES.FILE_TOO_LARGE(size=f'{max_bytes // (1024 * 1024)} MB'),
+            )
+
+        # Prefer readable storage names for admins, but fall back if the filesystem rejects it.
         id = str(uuid.uuid4())
         name = filename
-        filename = f"{id}_{filename}"
-        contents, file_path = Storage.upload_file(
-            file.file,
-            filename,
-            {
-                "OpenWebUI-User-Email": user.email,
-                "OpenWebUI-User-Id": user.id,
-                "OpenWebUI-User-Name": user.name,
-                "OpenWebUI-File-Id": id,
-            },
-        )
+        filename = f'{id}_{filename}'
+        tags = {
+            'OpenWebUI-User-Email': user.email,
+            'OpenWebUI-User-Id': user.id,
+            'OpenWebUI-User-Name': user.name,
+            'OpenWebUI-File-Id': id,
+        }
+        try:
+            file_size, file_path = await asyncio.to_thread(Storage.upload_file, file.file, filename, tags)
+        except OSError as e:
+            if e.errno != errno.ENAMETOOLONG:
+                log.exception(e)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=ERROR_MESSAGES.DEFAULT(e.strerror or 'Error uploading file'),
+                )
 
-        file_item = Files.insert_new_file(
+            file.file.seek(0)
+            filename = f'{id}.{file_extension}' if file_extension else id
+            try:
+                file_size, file_path = await asyncio.to_thread(Storage.upload_file, file.file, filename, tags)
+            except OSError as e:
+                log.exception(e)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=ERROR_MESSAGES.DEFAULT(e.strerror or 'Error uploading file'),
+                )
+
+        if knowledge_id:
+            try:
+                await check_knowledge_upload_limits(knowledge_id, 0, file_size=file_size, db=db)
+            except HTTPException:
+                await asyncio.to_thread(Storage.delete_file, file_path)
+                raise
+
+        # SHA-256 of raw uploaded bytes for incremental sync diffing.
+        # If the client pre-computed and sent file_hash, use that.
+        def _compute_hash() -> str:
+            file.file.seek(0)
+            digest = hashlib.sha256()
+            while chunk := file.file.read(64 * 1024):
+                digest.update(chunk)
+            return digest.hexdigest()
+
+        file_hash = file_metadata.get('file_hash') or await asyncio.to_thread(_compute_hash)
+
+        file_item = await Files.insert_new_file(
             user.id,
             FileForm(
                 **{
-                    "id": id,
-                    "filename": name,
-                    "path": file_path,
-                    "data": {
-                        **({"status": "pending"} if process else {}),
+                    'id': id,
+                    'filename': name,
+                    'path': file_path,
+                    'data': {
+                        **({'status': 'pending'} if process else {}),
                     },
-                    "meta": {
-                        "name": name,
-                        "content_type": file.content_type,
-                        "size": len(contents),
-                        "data": file_metadata,
+                    'meta': {
+                        'name': name,
+                        'content_type': (file.content_type if isinstance(file.content_type, str) else None),
+                        'size': file_size,
+                        'file_hash': file_hash,
+                        'data': file_metadata,
                     },
                 }
             ),
             db=db,
         )
 
-        if "channel_id" in file_metadata:
-            channel = Channels.get_channel_by_id_and_user_id(
-                file_metadata["channel_id"], user.id, db=db
-            )
+        if 'channel_id' in file_metadata:
+            channel = await Channels.get_channel_by_id_and_user_id(file_metadata['channel_id'], user.id, db=db)
             if channel:
-                Channels.add_file_to_channel_by_id(
-                    channel.id, file_item.id, user.id, db=db
-                )
+                await Channels.add_file_to_channel_by_id(channel.id, file_item.id, user.id, db=db)
 
         if process:
             if background_tasks and process_in_background:
-                background_tasks.add_task(
-                    process_uploaded_file,
-                    request,
-                    file,
-                    file_path,
-                    file_item,
-                    file_metadata,
-                    user,
-                )
-                return {"status": True, **file_item.model_dump()}
+
+                async def _background_handler():
+                    async with _knowledge_processing_semaphore if knowledge_id else nullcontext():
+                        await process_uploaded_file(
+                            request,
+                            file,
+                            file_path,
+                            file_item,
+                            file_metadata,
+                            user,
+                        )
+
+                background_tasks.add_task(_background_handler)
+                return {'status': True, **file_item.model_dump()}
             else:
-                process_uploaded_file(
+                await process_uploaded_file(
                     request,
                     file,
                     file_path,
@@ -322,136 +523,151 @@ def upload_file_handler(
                     user,
                     db=db,
                 )
-                return {"status": True, **file_item.model_dump()}
+                file_item = await Files.get_file_by_id(file_item.id) or file_item
+                return {'status': True, **file_item.model_dump()}
         else:
             if file_item:
                 return file_item
             else:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=ERROR_MESSAGES.DEFAULT("Error uploading file"),
+                    detail=ERROR_MESSAGES.DEFAULT('Error uploading file'),
                 )
 
+    except HTTPException as e:
+        raise e
     except Exception as e:
         log.exception(e)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=ERROR_MESSAGES.DEFAULT("Error uploading file"),
+            detail=(
+                ERROR_MESSAGES.EMPTY_CONTENT
+                if isinstance(e, ValueError) and e.args == (ERROR_MESSAGES.EMPTY_CONTENT,)
+                else ERROR_MESSAGES.DEFAULT('Error uploading file')
+            ),
         )
 
 
-############################
 # List Files
-############################
 
 
-@router.get("/", response_model=list[FileModelResponse])
+PAGE_SIZE = 50
+
+
+@router.get('/', response_model=FileListResponse)
 async def list_files(
     user=Depends(get_verified_user),
+    page: int = Query(1, ge=1, description='Page number (1-indexed)'),
     content: bool = Query(True),
-    db: Session = Depends(get_session),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    if user.role == "admin":
-        files = Files.get_files(db=db)
-    else:
-        files = Files.get_files_by_user_id(user.id, db=db)
+    skip = (page - 1) * PAGE_SIZE
+    user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
 
-    if not content:
-        for file in files:
-            if "content" in file.data:
-                del file.data["content"]
-
-    return files
+    return await Files.get_file_list(user_id=user_id, skip=skip, limit=PAGE_SIZE, content=content, db=db)
 
 
-############################
 # Search Files
-############################
 
 
-@router.get("/search", response_model=list[FileModelResponse])
+async def _search_files(filename: str, content: bool, skip: int, limit: int, user_id: str | None, db: AsyncSession):
+    return await Files.search_files(user_id=user_id, filename=filename, skip=skip, limit=limit, content=content, db=db)
+
+
+@router.get('/search', response_model=list[FileModelResponse])
 async def search_files(
     filename: str = Query(
         ...,
         description="Filename pattern to search for. Supports wildcards such as '*.txt'",
     ),
     content: bool = Query(True),
-    skip: int = Query(0, ge=0, description="Number of files to skip"),
-    limit: int = Query(
-        100, ge=1, le=1000, description="Maximum number of files to return"
-    ),
+    skip: int = Query(0, ge=0, description='Number of files to skip'),
+    limit: int = Query(100, ge=1, le=1000, description='Maximum number of files to return'),
     user=Depends(get_verified_user),
-    db: Session = Depends(get_session),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    """
-    Search for files by filename with support for wildcard patterns.
-    Uses SQL-based filtering with pagination for better performance.
-    """
-    # Determine user_id: null for admin (search all), user.id for regular users
-    user_id = None if user.role == "admin" else user.id
-
-    # Use optimized database query with pagination
-    files = Files.search_files(
-        user_id=user_id,
-        filename=filename,
-        skip=skip,
-        limit=limit,
-        db=db,
-    )
-
+    user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
+    files = await _search_files(filename, content, skip, limit, user_id, db)
     if not files:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="No files found matching the pattern.",
+            detail='No files found matching the pattern.',
         )
-
-    if not content:
-        for file in files:
-            if file.data and "content" in file.data:
-                del file.data["content"]
-
     return files
 
 
-############################
-# Delete All Files
-############################
-
-
-@router.delete("/all")
-async def delete_all_files(
-    user=Depends(get_admin_user), db: Session = Depends(get_session)
+@router.get('/user/search', response_model=list[FileModelResponse])
+async def search_user_files(
+    filename: str = Query('*'),
+    content: bool = Query(False),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=1000),
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    result = Files.delete_all_files(db=db)
+    return await _search_files(filename, content, skip, limit, user.id, db)
+
+
+# Count Files
+
+
+@router.get('/count', response_model=int)
+async def count_files(
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
+    return await Files.count_files_by_user_id(user_id=user_id, db=db)
+
+
+@router.get('/user/count', response_model=int)
+async def count_user_files(
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    return await Files.count_files_by_user_id(user_id=user.id, db=db)
+
+
+# Delete All Files
+
+
+@router.delete('/all')
+async def delete_all_files(
+    request: Request, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)
+):
+    files = await Files.get_files(db=db)
+    knowledge_ids = list((await db.scalars(select(KnowledgeFile.knowledge_id).distinct())).all())
+    result = await Files.delete_all_files(db=db)
     if result:
         try:
-            Storage.delete_all_files()
-            VECTOR_DB_CLIENT.reset()
+            await asyncio.to_thread(Storage.delete_files, [file.path for file in files if file.path])
+            # Drop only file-derived vectors. A reset would also wipe memories and other collections.
+            # Knowledge bases hold nothing but file chunks, and every file is gone.
+            for collection_name in [*(f'file-{file.id}' for file in files), *knowledge_ids]:
+                if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=collection_name):
+                    await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=collection_name)
         except Exception as e:
             log.exception(e)
-            log.error("Error deleting files")
+            log.error('Error deleting files')
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ERROR_MESSAGES.DEFAULT("Error deleting files"),
+                detail=ERROR_MESSAGES.DEFAULT('Error deleting files'),
             )
-        return {"message": "All files deleted successfully"}
+        await publish_event(request, EVENTS.FILE_ALL_DELETED, actor=user, subject_type='file')
+        return {'message': 'All files deleted successfully'}
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=ERROR_MESSAGES.DEFAULT("Error deleting files"),
+            detail=ERROR_MESSAGES.DEFAULT('Error deleting files'),
         )
 
 
-############################
 # Get File By Id
-############################
 
 
-@router.get("/{id}", response_model=Optional[FileModel])
-async def get_file_by_id(
-    id: str, user=Depends(get_verified_user), db: Session = Depends(get_session)
-):
-    file = Files.get_file_by_id(id, db=db)
+@router.get('/{id}', response_model=Optional[dict])
+async def get_file_by_id(id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
+    file = await Files.get_file_by_id(id, db=db)
 
     if not file:
         raise HTTPException(
@@ -459,12 +675,13 @@ async def get_file_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "read", user, db=db)
-    ):
-        return file
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+        config = await Config.get_many(
+            'rag.full_context_char_threshold', 'rag.full_text_threshold_type', 'rag.tiktoken_encoding_name', db=db
+        )
+        content = (file.data or {}).get('content') or ''
+        full_text = await asyncio.to_thread(is_full_text, content, config)
+        return {**file.model_dump(), 'full_text': full_text}
     else:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -472,62 +689,60 @@ async def get_file_by_id(
         )
 
 
-@router.get("/{id}/process/status")
+@router.get('/{id}/process/status')
 async def get_file_process_status(
     id: str,
     stream: bool = Query(False),
     user=Depends(get_verified_user),
-    db: Session = Depends(get_session),
 ):
-    file = Files.get_file_by_id(id, db=db)
+    # Let DB helpers own short-lived sessions so remote calls and streams do not hold pool connections.
+    file_owner_ids = await Files.get_owner_ids_by_file_ids([id])
 
-    if not file:
+    if id not in file_owner_ids:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "read", user, db=db)
-    ):
+    if file_owner_ids[id] == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user):
         if stream:
             MAX_FILE_PROCESSING_DURATION = 3600 * 2
 
             async def event_stream(file_id):
-                # NOTE: We intentionally do NOT capture the request's db session here.
-                # Each poll creates its own short-lived session to avoid holding a
-                # connection for hours. A WebSocket push would be more efficient.
                 for _ in range(MAX_FILE_PROCESSING_DURATION):
-                    file_item = Files.get_file_by_id(file_id)  # Creates own session
-                    if file_item:
-                        data = file_item.model_dump().get("data", {})
-                        status = data.get("status")
+                    file_status = await Files.get_file_status_by_id(file_id)
+                    if file_status:
+                        status = file_status['status']
 
                         if status:
-                            event = {"status": status}
-                            if status == "failed":
-                                event["error"] = data.get("error")
+                            event = {'status': status}
+                            if status == 'failed':
+                                event['error'] = file_status['error']
 
-                            yield f"data: {json.dumps(event)}\n\n"
-                            if status in ("completed", "failed"):
+                            yield f'data: {JSONCodec.dumps(event)}\n\n'
+                            if status in ('completed', 'failed'):
                                 break
                         else:
                             # Legacy
                             break
                     else:
-                        yield f"data: {json.dumps({'status': 'not_found'})}\n\n"
+                        yield f'data: {JSONCodec.dumps({"status": "not_found"})}\n\n'
                         break
 
                     await asyncio.sleep(1)
 
             return StreamingResponse(
-                event_stream(file.id),
-                media_type="text/event-stream",
+                event_stream(id),
+                media_type='text/event-stream',
             )
         else:
-            return {"status": file.data.get("status", "pending")}
+            file_status = await Files.get_file_status_by_id(id)
+            if not file_status:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=ERROR_MESSAGES.NOT_FOUND,
+                )
+            return {'status': file_status['status'] or 'pending', 'error': file_status['error']}
     else:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -535,16 +750,14 @@ async def get_file_process_status(
         )
 
 
-############################
 # Get File Data Content By Id
-############################
 
 
-@router.get("/{id}/data/content")
+@router.get('/{id}/data/content')
 async def get_file_data_content_by_id(
-    id: str, user=Depends(get_verified_user), db: Session = Depends(get_session)
+    id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
 ):
-    file = Files.get_file_by_id(id, db=db)
+    file = await Files.get_file_by_id(id, db=db)
 
     if not file:
         raise HTTPException(
@@ -552,12 +765,8 @@ async def get_file_data_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "read", user, db=db)
-    ):
-        return {"content": file.data.get("content", "")}
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+        return {'content': file.data.get('content', '')}
     else:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -565,24 +774,22 @@ async def get_file_data_content_by_id(
         )
 
 
-############################
 # Update File Data Content By Id
-############################
 
 
 class ContentForm(BaseModel):
     content: str
 
 
-@router.post("/{id}/data/content/update")
+@router.post('/{id}/data/content/update')
 async def update_file_data_content_by_id(
     request: Request,
     id: str,
     form_data: ContentForm,
     user=Depends(get_verified_user),
-    db: Session = Depends(get_session),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    file = Files.get_file_by_id(id, db=db)
+    file = await Files.get_file_by_id(id, db=db)
 
     if not file:
         raise HTTPException(
@@ -590,23 +797,68 @@ async def update_file_data_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "write", user, db=db)
-    ):
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+        if not form_data.content.strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.EMPTY_CONTENT)
+
+        max_size = await Config.get('rag.file.max_size')
+        if max_size and len(form_data.content.encode('utf-8')) > int(max_size) * 1024 * 1024:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=ERROR_MESSAGES.FILE_TOO_LARGE(size=f'{max_size} MB'),
+            )
         try:
-            process_file(
+            await process_file(
                 request,
                 ProcessFileForm(file_id=id, content=form_data.content),
                 user=user,
+                db=db,
             )
-            file = Files.get_file_by_id(id=id, db=db)
+            file = await Files.get_file_by_id(id=id, db=db)
         except Exception as e:
             log.exception(e)
-            log.error(f"Error processing file: {file.id}")
+            log.error(f'Error processing file: {id}')
+            raise HTTPException(
+                status_code=500, detail='Failed to process indexed text. Your changes were not fully indexed.'
+            ) from e
 
-        return {"content": file.data.get("content", "")}
+        # Propagate content change to all knowledge collections referencing
+        # this file.  Without this the old embeddings remain in the knowledge
+        # collection and RAG returns both stale and current data (#20558).
+        knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
+        failed_collections = []
+        for knowledge in knowledges:
+            try:
+                old_vectors = await ASYNC_VECTOR_DB_CLIENT.query(collection_name=knowledge.id, filter={'file_id': id})
+                old_vector_ids = old_vectors.ids[0] if old_vectors and old_vectors.ids else []
+
+                # Re-add from the now-updated file-{file_id} collection before
+                # removing old vectors, so a failed reindex keeps the KB usable.
+                await process_file(
+                    request,
+                    ProcessFileForm(file_id=id, collection_name=knowledge.id),
+                    user=user,
+                    db=db,
+                )
+                if old_vector_ids:
+                    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, ids=old_vector_ids)
+            except Exception as e:
+                log.warning(f'Failed to update knowledge {knowledge.id} after content change for file {id}: {e}')
+                failed_collections.append(knowledge.id)
+
+        await publish_event(
+            request,
+            EVENTS.FILE_CONTENT_UPDATED,
+            actor=user,
+            subject_id=id,
+            data={'content_preview': form_data.content[:300]},
+        )
+        if failed_collections:
+            raise HTTPException(
+                status_code=500,
+                detail='Indexed text was saved, but some knowledge collections could not be reindexed. Retry saving to complete indexing.',
+            )
+        return {'content': file.data.get('content', '')}
     else:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -614,19 +866,17 @@ async def update_file_data_content_by_id(
         )
 
 
-############################
 # Get File Content By Id
-############################
 
 
-@router.get("/{id}/content")
+@router.get('/{id}/content')
 async def get_file_content_by_id(
     id: str,
     user=Depends(get_verified_user),
     attachment: bool = Query(False),
-    db: Session = Depends(get_session),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    file = Files.get_file_by_id(id, db=db)
+    file = await Files.get_file_by_id(id, db=db)
 
     if not file:
         raise HTTPException(
@@ -634,42 +884,32 @@ async def get_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "read", user, db=db)
-    ):
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
         try:
-            file_path = Storage.get_file(file.path)
+            if not file.path:
+                raise HTTPException(status_code=404, detail='Original file is unavailable.')
+            file_path = await asyncio.to_thread(Storage.get_file, file.path)
             file_path = Path(file_path)
 
             # Check if the file already exists in the cache
             if file_path.is_file():
                 # Handle Unicode filenames
-                filename = file.meta.get("name", file.filename)
+                filename = file.meta.get('name', file.filename)
                 encoded_filename = quote(filename)  # RFC5987 encoding
 
-                content_type = file.meta.get("content_type")
-                filename = file.meta.get("name", file.filename)
+                content_type = file.meta.get('content_type')
+                filename = file.meta.get('name', file.filename)
                 encoded_filename = quote(filename)
                 headers = {}
 
                 if attachment:
-                    headers["Content-Disposition"] = (
-                        f"attachment; filename*=UTF-8''{encoded_filename}"
-                    )
+                    headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{encoded_filename}"
                 else:
-                    if content_type == "application/pdf" or filename.lower().endswith(
-                        ".pdf"
-                    ):
-                        headers["Content-Disposition"] = (
-                            f"inline; filename*=UTF-8''{encoded_filename}"
-                        )
-                        content_type = "application/pdf"
-                    elif content_type != "text/plain":
-                        headers["Content-Disposition"] = (
-                            f"attachment; filename*=UTF-8''{encoded_filename}"
-                        )
+                    if content_type == 'application/pdf' or filename.lower().endswith('.pdf'):
+                        headers['Content-Disposition'] = f"inline; filename*=UTF-8''{encoded_filename}"
+                        content_type = 'application/pdf'
+                    elif content_type != 'text/plain':
+                        headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{encoded_filename}"
 
                 return FileResponse(file_path, headers=headers, media_type=content_type)
 
@@ -678,12 +918,14 @@ async def get_file_content_by_id(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=ERROR_MESSAGES.NOT_FOUND,
                 )
+        except HTTPException as e:
+            raise e
         except Exception as e:
             log.exception(e)
-            log.error("Error getting file content")
+            log.error('Error getting file content')
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ERROR_MESSAGES.DEFAULT("Error getting file content"),
+                detail=ERROR_MESSAGES.DEFAULT('Error getting file content'),
             )
     else:
         raise HTTPException(
@@ -692,11 +934,11 @@ async def get_file_content_by_id(
         )
 
 
-@router.get("/{id}/content/html")
+@router.get('/{id}/content/html')
 async def get_html_file_content_by_id(
-    id: str, user=Depends(get_verified_user), db: Session = Depends(get_session)
+    id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
 ):
-    file = Files.get_file_by_id(id, db=db)
+    file = await Files.get_file_by_id(id, db=db)
 
     if not file:
         raise HTTPException(
@@ -704,37 +946,35 @@ async def get_html_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    file_user = Users.get_user_by_id(file.user_id, db=db)
-    if not file_user.role == "admin":
+    file_user = await Users.get_user_by_id(file.user_id, db=db)
+    if not file_user or file_user.role != 'admin':
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "read", user, db=db)
-    ):
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
         try:
-            file_path = Storage.get_file(file.path)
+            file_path = await asyncio.to_thread(Storage.get_file, file.path)
             file_path = Path(file_path)
 
             # Check if the file already exists in the cache
             if file_path.is_file():
-                log.info(f"file_path: {file_path}")
+                log.debug('file_path: %s', file_path)
                 return FileResponse(file_path)
             else:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=ERROR_MESSAGES.NOT_FOUND,
                 )
+        except HTTPException as e:
+            raise e
         except Exception as e:
             log.exception(e)
-            log.error("Error getting file content")
+            log.error('Error getting file content')
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ERROR_MESSAGES.DEFAULT("Error getting file content"),
+                detail=ERROR_MESSAGES.DEFAULT('Error getting file content'),
             )
     else:
         raise HTTPException(
@@ -743,11 +983,11 @@ async def get_html_file_content_by_id(
         )
 
 
-@router.get("/{id}/content/{file_name}")
+@router.get('/{id}/content/{file_name}')
 async def get_file_content_by_id(
-    id: str, user=Depends(get_verified_user), db: Session = Depends(get_session)
+    id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
 ):
-    file = Files.get_file_by_id(id, db=db)
+    file = await Files.get_file_by_id(id, db=db)
 
     if not file:
         raise HTTPException(
@@ -755,44 +995,36 @@ async def get_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "read", user, db=db)
-    ):
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
         file_path = file.path
 
         # Handle Unicode filenames
-        filename = file.meta.get("name", file.filename)
+        filename = file.meta.get('name', file.filename)
         encoded_filename = quote(filename)  # RFC5987 encoding
-        headers = {
-            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}"
-        }
+        headers = {'Content-Disposition': f"attachment; filename*=UTF-8''{encoded_filename}"}
 
         if file_path:
-            file_path = Storage.get_file(file_path)
+            file_path = await asyncio.to_thread(Storage.get_file, file_path)
             file_path = Path(file_path)
 
             # Check if the file already exists in the cache
             if file_path.is_file():
-                return FileResponse(file_path, headers=headers)
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=ERROR_MESSAGES.NOT_FOUND,
-                )
-        else:
+                return FileResponse(file_path, headers=headers, media_type=file.meta.get('content_type') or None)
+
+        # Legacy records can retain a path after their original upload has disappeared.
+        # Preserve their indexed text as the download fallback.
+        if not file_path or not file_path.is_file():
             # File path doesn’t exist, return the content as .txt if possible
-            file_content = file.content.get("content", "")
+            file_content = file.data.get('content', '')
             file_name = file.filename
 
             # Create a generator that encodes the file content
             def generator():
-                yield file_content.encode("utf-8")
+                yield file_content.encode('utf-8')
 
             return StreamingResponse(
                 generator(),
-                media_type="text/plain",
+                media_type='text/plain',
                 headers=headers,
             )
     else:
@@ -802,16 +1034,22 @@ async def get_file_content_by_id(
         )
 
 
-############################
-# Delete File By Id
-############################
+# Rename File By Id
 
 
-@router.delete("/{id}")
-async def delete_file_by_id(
-    id: str, user=Depends(get_verified_user), db: Session = Depends(get_session)
+class FileRenameForm(BaseModel):
+    filename: str
+
+
+@router.post('/{id}/rename')
+async def rename_file_by_id(
+    request: Request,
+    id: str,
+    form_data: FileRenameForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    file = Files.get_file_by_id(id, db=db)
+    file = await Files.get_file_by_id(id, db=db)
 
     if not file:
         raise HTTPException(
@@ -819,29 +1057,84 @@ async def delete_file_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "write", user, db=db)
-    ):
-
-        result = Files.delete_file_by_id(id, db=db)
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+        result = await Files.update_file_name_by_id(id, form_data.filename, db=db)
         if result:
-            try:
-                Storage.delete_file(file.path)
-                VECTOR_DB_CLIENT.delete(collection_name=f"file-{id}")
-            except Exception as e:
-                log.exception(e)
-                log.error("Error deleting files")
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=ERROR_MESSAGES.DEFAULT("Error deleting files"),
-                )
-            return {"message": "File deleted successfully"}
+            await publish_event(
+                request,
+                EVENTS.FILE_RENAMED,
+                actor=user,
+                subject_id=id,
+                data={'filename': form_data.filename},
+            )
+            return result
         else:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ERROR_MESSAGES.DEFAULT("Error deleting file"),
+                detail=ERROR_MESSAGES.DEFAULT('Error renaming file'),
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+
+# Delete File By Id
+
+
+@router.delete('/{id}')
+async def delete_file_by_id(
+    request: Request, id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
+):
+    file = await Files.get_file_by_id(id, db=db)
+
+    if not file:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+        # Clean up KB associations and embeddings before deleting
+        knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
+        for knowledge in knowledges:
+            # Remove KB-file relationship
+            await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, id, db=db)
+            # Clean KB embeddings (same logic as /knowledge/{id}/file/remove)
+            try:
+                await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': id})
+                if file.hash:
+                    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'hash': file.hash})
+            except Exception as e:
+                log.debug('KB embedding cleanup for %s: %s', knowledge.id, e)
+
+        result = await Files.delete_file_by_id(id, db=db)
+        if result:
+            try:
+                await asyncio.to_thread(Storage.delete_file, file.path)
+                file_collection = f'file-{id}'
+                if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
+                    await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
+            except Exception as e:
+                log.exception(e)
+                log.error('Error deleting files')
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=ERROR_MESSAGES.DEFAULT('Error deleting files'),
+                )
+            await publish_event(
+                request,
+                EVENTS.FILE_DELETED,
+                actor=user,
+                subject_id=id,
+                data={'filename': file.filename},
+            )
+            return {'message': 'File deleted successfully'}
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ERROR_MESSAGES.DEFAULT('Error deleting file'),
             )
     else:
         raise HTTPException(
