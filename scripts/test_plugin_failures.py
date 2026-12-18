@@ -499,20 +499,19 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
                     await sync({'groups': []}, token)
                 async with get_async_db() as session:
                     ids = set(await session.scalars(select(GroupMember.group_id)))
-                    self.assertEqual(ids, {'manual', 'other'})
-            self.assertEqual(refresh.await_count, 5)
+                    self.assertEqual(ids, {'local', 'manual', 'other'})
+            self.assertEqual(refresh.await_count, 4)
             await sync({'groups': ['managed']})
-            async with get_async_db() as session:
-                session.add(GroupMember(id='local', group_id='local', user_id='u', oauth_provider='idp'))
-                await session.commit()
             with self.assertRaises(HTTPException) as denied:
                 await sync({})
             self.assertEqual(denied.exception.status_code, 403)
             async with get_async_db() as session:
-                self.assertIsNone(await session.get(GroupMember, 'local'))
+                # A blocked group keeps its provider grant whatever the claim says.
+                kept = await session.get(GroupMember, 'local')
+                self.assertEqual(kept.provider_grants(), {'idp'})
             await oauth.Groups.sync_oauth_memberships('u', 'second', ['managed'], lambda _: False)
             await sync({'groups': []})
-            self.assertEqual(refresh.await_count, 7)
+            self.assertEqual(refresh.await_count, 5)
             await oauth.Groups.add_users_to_group('managed', ['u'])
             await oauth.Groups.sync_oauth_memberships('u', 'second', [], lambda _: False)
             async with get_async_db() as session:
@@ -529,6 +528,38 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
             await sync({'groups': []})
             async with get_async_db() as session:
                 self.assertIsNone(await session.get(GroupMember, grant.id))
+
+            # A SCIM full replacement that keeps an OAuth member makes the membership independent.
+            await sync({'groups': ['managed']})
+            await oauth.Groups.set_group_user_ids_by_id('managed', ['u'])
+            await sync({'groups': []})
+            async with get_async_db() as session:
+                grant = await session.scalar(select(GroupMember).where(GroupMember.group_id == 'managed'))
+                self.assertIsNone(grant.oauth_provider)
+                self.assertEqual(grant.provider_grants(), set())
+            await oauth.Groups.set_group_user_ids_by_id('managed', [])
+            async with get_async_db() as session:
+                self.assertIsNone(await session.scalar(select(GroupMember).where(GroupMember.group_id == 'managed')))
+
+    async def test_empty_roles_claim(self):
+        manager = object.__new__(oauth.OAuthManager)
+        config = SimpleNamespace(ENABLE_OAUTH_ROLE_MANAGEMENT=True, OAUTH_ROLES_CLAIM='roles',
+                                 OAUTH_ALLOWED_ROLES=['member'], OAUTH_ADMIN_ROLES=['admin'],
+                                 DEFAULT_USER_ROLE='pending')
+        admin = SimpleNamespace(role='admin')
+        with patch.multiple(oauth, get_oauth_runtime_config=AsyncMock(return_value=config)), \
+                patch.object(oauth.Users, 'get_num_users', AsyncMock(return_value=2)):
+            # A missing claim keeps the current role; an explicit empty array revokes it.
+            self.assertEqual(await manager.get_user_role(admin, {}), 'admin')
+            self.assertEqual(await manager.get_user_role(admin, {'roles': ['admin']}), 'admin')
+            self.assertEqual(await manager.get_user_role(admin, {'roles': ['member']}), 'user')
+            for user in (admin, None):
+                with self.assertRaises(HTTPException) as denied:
+                    await manager.get_user_role(user, {'roles': []})
+                self.assertEqual(denied.exception.status_code, 403)
+            config.OAUTH_ALLOWED_ROLES = ['*']
+            self.assertEqual(await manager.get_user_role(admin, {'roles': []}), 'user')
+            self.assertEqual(await manager.get_user_role(admin, {}), 'admin')
 
     async def test_team_move(self):
         from open_webui.internal.db import engine

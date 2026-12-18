@@ -1809,6 +1809,8 @@ class OAuthManager(OAuthSessionRefresher):
             oauth_admin_roles = auth_config.OAUTH_ADMIN_ROLES
             oauth_roles = []
             # Keep existing users at their current role unless the provider sent roles.
+            # An explicit empty array means the provider revoked every role.
+            revoked = False
             role = user.role if user else auth_config.DEFAULT_USER_ROLE
 
             if oauth_claim:
@@ -1818,6 +1820,7 @@ class OAuthManager(OAuthSessionRefresher):
 
                 if isinstance(claim_data, list):
                     oauth_roles = claim_data
+                    revoked = not claim_data
                 elif isinstance(claim_data, str):
                     # Split by the configured separator if present
                     if OAUTH_ROLES_SEPARATOR and OAUTH_ROLES_SEPARATOR in claim_data:
@@ -1837,7 +1840,7 @@ class OAuthManager(OAuthSessionRefresher):
             log.debug('Accepted admin roles: %s', oauth_admin_roles)
 
             # If roles are present in the token, they must match; otherwise deny access
-            if oauth_roles:
+            if oauth_roles or revoked:
                 matched = False
                 for allowed_role in oauth_allowed_roles:
                     if allowed_role == '*' or allowed_role in oauth_roles:

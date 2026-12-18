@@ -533,9 +533,11 @@ class GroupTable:
         async with hierarchy_transaction() as session:
             if not await session.get(Group, group_id):
                 raise GroupHierarchyError('Group not found.', 404)
-            previous = set(
-                (await session.execute(select(GroupMember.user_id).where(GroupMember.group_id == group_id))).scalars()
-            )
+            grants = {
+                grant.user_id: grant
+                for grant in await session.scalars(select(GroupMember).where(GroupMember.group_id == group_id))
+            }
+            previous = set(grants)
             requested = set(user_ids)
             await session.execute(
                 delete(GroupMember).where(
@@ -543,6 +545,12 @@ class GroupTable:
                 )
             )
             now = int(time.time())
+            # A full member list keeps these members whatever OAuth later revokes, like an explicit add.
+            for uid in previous & requested:
+                grant = grants[uid]
+                if grant.oauth_provider:
+                    grant.set_grants(grant.provider_grants(), manual=True)
+                    grant.updated_at = now
             session.add_all(
                 [
                     GroupMember(id=str(uuid.uuid4()), group_id=group_id, user_id=uid, created_at=now, updated_at=now)
@@ -735,11 +743,12 @@ class GroupTable:
             verified = True
             for gid, name, grant in await session.execute(query):
                 grants[gid] = grant
+                # OAuth leaves blocked groups untouched; administrators manage them.
+                if blocked(name):
+                    continue
                 held = grant is not None and provider in grant.provider_grants()
                 if held:
                     managed.add(gid)
-                if blocked(name):
-                    continue
                 if name in requested or (names is None and held):
                     target.add(gid)
                 if names is None and held:
