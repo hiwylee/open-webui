@@ -3,16 +3,22 @@
 	const { saveAs } = fileSaver;
 
 	import { downloadDatabase } from '$lib/apis/utils';
-	import { onMount, getContext } from 'svelte';
-	import { config, user } from '$lib/stores';
+	import { getContext } from 'svelte';
+	import { config } from '$lib/stores';
 	import { toast } from 'svelte-sonner';
 	import { getAllUserChats } from '$lib/apis/chats';
 	import { getAllUsers } from '$lib/apis/users';
 	import { exportConfig, importConfig } from '$lib/apis/configs';
+	import AdminSettingRow from './AdminSettingRow.svelte';
+	import AdminSettingSection from './AdminSettingSection.svelte';
 
-	const i18n = getContext('i18n');
+	const i18n: any = getContext('i18n');
 
 	export let saveHandler: Function;
+
+	let configImportInputElement: HTMLInputElement;
+	const actionButtonClass =
+		'text-xs text-base-500 transition-colors hover:text-base-900 dark:text-base-500 dark:hover:text-base-0';
 
 	const exportAllUserChats = async () => {
 		let blob = new Blob([JSON.stringify(await getAllUserChats(localStorage.token))], {
@@ -43,194 +49,128 @@
 		const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
 		saveAs(blob, 'users.csv');
 	};
-
-	onMount(async () => {
-		// permissions = await getUserPermissions(localStorage.token);
-	});
 </script>
 
-<form
-	class="flex flex-col h-full justify-between space-y-3 text-sm"
-	on:submit|preventDefault={async () => {
-		saveHandler();
-	}}
->
-	<div class=" space-y-3 overflow-y-scroll scrollbar-hidden h-full">
-		<div>
-			<div class=" mb-2 text-sm font-medium">{$i18n.t('Database')}</div>
+<div class="flex flex-col h-full justify-between text-sm">
+	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
+		<input
+			id="config-json-input"
+			bind:this={configImportInputElement}
+			hidden
+			type="file"
+			accept=".json"
+			on:change={(e) => {
+				const file = e.target.files[0];
+				const reader = new FileReader();
 
-			<input
-				id="config-json-input"
-				hidden
-				type="file"
-				accept=".json"
-				on:change={(e) => {
-					const file = e.target.files[0];
-					const reader = new FileReader();
-
-					reader.onload = async (e) => {
-						const res = await importConfig(localStorage.token, JSON.parse(e.target.result)).catch(
-							(error) => {
-								toast.error(`${error}`);
-							}
-						);
-
-						if (res) {
-							toast.success($i18n.t('Config imported successfully'));
+				reader.onload = async (e) => {
+					const res = await importConfig(localStorage.token, JSON.parse(e.target.result)).catch(
+						(error) => {
+							toast.error(`${error}`);
 						}
-						e.target.value = null;
-					};
+					);
 
-					reader.readAsText(file);
-				}}
-			/>
+					if (res) {
+						toast.success($i18n.t('Config imported successfully'));
+					}
+					e.target.value = null;
+				};
 
-			<button
-				type="button"
-				class=" flex rounded-md py-2 px-3 w-full hover:bg-gray-200 dark:hover:bg-gray-800 transition"
-				on:click={async () => {
-					document.getElementById('config-json-input').click();
-				}}
+				reader.readAsText(file);
+			}}
+		/>
+
+		<AdminSettingSection title={$i18n.t('settings.admin.db.sections.config.title')} first>
+			<AdminSettingRow
+				let:labelId
+				label={$i18n.t('settings.admin.db.importConfig.label')}
+				description={$i18n.t('settings.admin.db.importConfig.description')}
 			>
-				<div class=" self-center mr-3">
-					<svg
-						xmlns="http://www.w3.org/2000/svg"
-						viewBox="0 0 16 16"
-						fill="currentColor"
-						class="w-4 h-4"
-					>
-						<path d="M2 3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3Z" />
-						<path
-							fill-rule="evenodd"
-							d="M13 6H3v6a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V6ZM8.75 7.75a.75.75 0 0 0-1.5 0v2.69L6.03 9.22a.75.75 0 0 0-1.06 1.06l2.5 2.5a.75.75 0 0 0 1.06 0l2.5-2.5a.75.75 0 1 0-1.06-1.06l-1.22 1.22V7.75Z"
-							clip-rule="evenodd"
-						/>
-					</svg>
-				</div>
-				<div class=" self-center text-sm font-medium">
-					{$i18n.t('Import Config from JSON File')}
-				</div>
-			</button>
+				<button
+					id={`${labelId}-control`}
+					class={actionButtonClass}
+					on:click={() => {
+						configImportInputElement.click();
+					}}
+					type="button"
+				>
+					{$i18n.t('Import')}
+				</button>
+			</AdminSettingRow>
 
-			<button
-				type="button"
-				class=" flex rounded-md py-2 px-3 w-full hover:bg-gray-200 dark:hover:bg-gray-800 transition"
-				on:click={async () => {
-					const config = await exportConfig(localStorage.token);
-					const blob = new Blob([JSON.stringify(config)], {
-						type: 'application/json'
-					});
-					saveAs(blob, `config-${Date.now()}.json`);
-				}}
+			<AdminSettingRow
+				let:labelId
+				label={$i18n.t('settings.admin.db.exportConfig.label')}
+				description={$i18n.t('settings.admin.db.exportConfig.description')}
 			>
-				<div class=" self-center mr-3">
-					<svg
-						xmlns="http://www.w3.org/2000/svg"
-						viewBox="0 0 16 16"
-						fill="currentColor"
-						class="w-4 h-4"
-					>
-						<path d="M2 3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3Z" />
-						<path
-							fill-rule="evenodd"
-							d="M13 6H3v6a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V6ZM8.75 7.75a.75.75 0 0 0-1.5 0v2.69L6.03 9.22a.75.75 0 0 0-1.06 1.06l2.5 2.5a.75.75 0 0 0 1.06 0l2.5-2.5a.75.75 0 1 0-1.06-1.06l-1.22 1.22V7.75Z"
-							clip-rule="evenodd"
-						/>
-					</svg>
-				</div>
-				<div class=" self-center text-sm font-medium">
-					{$i18n.t('Export Config to JSON File')}
-				</div>
-			</button>
+				<button
+					id={`${labelId}-control`}
+					class={actionButtonClass}
+					on:click={async () => {
+						const config = await exportConfig(localStorage.token);
+						const blob = new Blob([JSON.stringify(config)], {
+							type: 'application/json'
+						});
+						saveAs(blob, `config-${Date.now()}.json`);
+					}}
+					type="button"
+				>
+					{$i18n.t('Export')}
+				</button>
+			</AdminSettingRow>
+		</AdminSettingSection>
 
-			<hr class="border-gray-50 dark:border-gray-850/30 my-1" />
-
-			{#if $config?.features.enable_admin_export ?? true}
-				<div class="  flex w-full justify-between">
-					<!-- <div class=" self-center text-xs font-medium">{$i18n.t('Allow Chat Deletion')}</div> -->
-
+		{#if $config?.features.enable_admin_export ?? true}
+			<AdminSettingSection title={$i18n.t('settings.admin.db.sections.export.title')}>
+				<AdminSettingRow
+					let:labelId
+					label={$i18n.t('settings.admin.db.database.label')}
+					description={$i18n.t('settings.admin.db.database.description')}
+				>
 					<button
-						class=" flex rounded-md py-1.5 px-3 w-full hover:bg-gray-200 dark:hover:bg-gray-800 transition"
-						type="button"
+						id={`${labelId}-control`}
+						class={actionButtonClass}
 						on:click={() => {
-							// exportAllUserChats();
-
 							downloadDatabase(localStorage.token).catch((error) => {
 								toast.error(`${error}`);
 							});
 						}}
+						type="button"
 					>
-						<div class=" self-center mr-3">
-							<svg
-								xmlns="http://www.w3.org/2000/svg"
-								viewBox="0 0 16 16"
-								fill="currentColor"
-								class="w-4 h-4"
-							>
-								<path d="M2 3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3Z" />
-								<path
-									fill-rule="evenodd"
-									d="M13 6H3v6a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V6ZM8.75 7.75a.75.75 0 0 0-1.5 0v2.69L6.03 9.22a.75.75 0 0 0-1.06 1.06l2.5 2.5a.75.75 0 0 0 1.06 0l2.5-2.5a.75.75 0 1 0-1.06-1.06l-1.22 1.22V7.75Z"
-									clip-rule="evenodd"
-								/>
-							</svg>
-						</div>
-						<div class=" self-center text-sm font-medium">{$i18n.t('Download Database')}</div>
+						{$i18n.t('settings.admin.db.database.label')}
 					</button>
-				</div>
+				</AdminSettingRow>
 
-				<button
-					class=" flex rounded-md py-2 px-3 w-full hover:bg-gray-200 dark:hover:bg-gray-800 transition"
-					on:click={() => {
-						exportAllUserChats();
-					}}
+				<AdminSettingRow
+					let:labelId
+					label={$i18n.t('settings.admin.db.allChats.label')}
+					description={$i18n.t('settings.admin.db.allChats.description')}
 				>
-					<div class=" self-center mr-3">
-						<svg
-							xmlns="http://www.w3.org/2000/svg"
-							viewBox="0 0 16 16"
-							fill="currentColor"
-							class="w-4 h-4"
-						>
-							<path d="M2 3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3Z" />
-							<path
-								fill-rule="evenodd"
-								d="M13 6H3v6a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V6ZM8.75 7.75a.75.75 0 0 0-1.5 0v2.69L6.03 9.22a.75.75 0 0 0-1.06 1.06l2.5 2.5a.75.75 0 0 0 1.06 0l2.5-2.5a.75.75 0 1 0-1.06-1.06l-1.22 1.22V7.75Z"
-								clip-rule="evenodd"
-							/>
-						</svg>
-					</div>
-					<div class=" self-center text-sm font-medium">
-						{$i18n.t('Export All Chats (All Users)')}
-					</div>
-				</button>
+					<button
+						id={`${labelId}-control`}
+						class={actionButtonClass}
+						on:click={exportAllUserChats}
+						type="button"
+					>
+						{$i18n.t('Export')}
+					</button>
+				</AdminSettingRow>
 
-				<button
-					class=" flex rounded-md py-2 px-3 w-full hover:bg-gray-200 dark:hover:bg-gray-800 transition"
-					on:click={() => {
-						exportUsers();
-					}}
+				<AdminSettingRow
+					let:labelId
+					label={$i18n.t('settings.admin.db.users.label')}
+					description={$i18n.t('settings.admin.db.users.description')}
 				>
-					<div class=" self-center mr-3">
-						<svg
-							xmlns="http://www.w3.org/2000/svg"
-							viewBox="0 0 16 16"
-							fill="currentColor"
-							class="w-4 h-4"
-						>
-							<path d="M2 3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3Z" />
-							<path
-								fill-rule="evenodd"
-								d="M13 6H3v6a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V6ZM8.75 7.75a.75.75 0 0 0-1.5 0v2.69L6.03 9.22a.75.75 0 0 0-1.06 1.06l2.5 2.5a.75.75 0 0 0 1.06 0l2.5-2.5a.75.75 0 1 0-1.06-1.06l-1.22 1.22V7.75Z"
-								clip-rule="evenodd"
-							/>
-						</svg>
-					</div>
-					<div class=" self-center text-sm font-medium">
-						{$i18n.t('Export Users')}
-					</div>
-				</button>
-			{/if}
-		</div>
+					<button
+						id={`${labelId}-control`}
+						class={actionButtonClass}
+						on:click={exportUsers}
+						type="button"
+					>
+						{$i18n.t('Export')}
+					</button>
+				</AdminSettingRow>
+			</AdminSettingSection>
+		{/if}
 	</div>
-</form>
+</div>

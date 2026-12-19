@@ -1,14 +1,16 @@
 <script lang="ts">
+	import ProfileImage from '$lib/components/chat/Messages/ProfileImage.svelte';
 	import { toast } from 'svelte-sonner';
-	import { getContext, onMount } from 'svelte';
+	import { getContext, onMount, onDestroy } from 'svelte';
 
-	const i18n = getContext('i18n');
+	const i18n = getContext('i18n') as any;
 
-	import { user as _user } from '$lib/stores';
-	import { getUserById, searchUsers } from '$lib/apis/users';
+	import { config, user as _user } from '$lib/stores';
+	import { getUserInfoById, searchUsers } from '$lib/apis/users';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 
 	import XMark from '$lib/components/icons/XMark.svelte';
+	import Search from '$lib/components/icons/Search.svelte';
 	import Pagination from '$lib/components/common/Pagination.svelte';
 	import ProfilePreview from '$lib/components/channel/Messages/Message/ProfilePreview.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
@@ -17,41 +19,108 @@
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import Checkbox from '$lib/components/common/Checkbox.svelte';
 	import { getGroups } from '$lib/apis/groups';
+	import { getTeams, type Team } from '$lib/apis/teams';
+	import TeamIcon from '$lib/components/teams/TeamIcon.svelte';
+	import type { App } from '$lib/apis/apps';
+	import Grid from '$lib/components/icons/Grid.svelte';
 
 	export let includeGroups = true;
-	export let pagination = false;
+	export let includeTeams = false;
+	export let includeUsers = true;
+	export let pagination = true;
+	export let includeSessionUser = false;
+	export let accessGrants: { principal_type: string; principal_id: string }[] = [];
 
-	export let groupIds = [];
-	export let userIds = [];
+	export let groupIds: string[] = [];
+	export let teamIds: string[] = [];
+	export let userIds: string[] = [];
+	export let appIds: string[] = [];
+	export let apps: App[] = [];
+	$: filteredApps = apps.filter((app) =>
+		`${app.name} ${app.slug}`.toLowerCase().includes(query.toLowerCase())
+	);
 
-	let groups = null;
-	let filteredGroups = [];
+	let groups: any[] | null = null;
+	let filteredGroups: any[] = [];
+	let teams: Team[] = [];
+
+	const hasGrant = (principalType: string, principalId: string) =>
+		accessGrants.some(
+			(grant) => grant.principal_type === principalType && grant.principal_id === principalId
+		);
 
 	$: filteredGroups = groups
-		? groups.filter((group) => group.name.toLowerCase().includes(query.toLowerCase()))
+		? groups.filter(
+				(group) =>
+					group.name.toLowerCase().includes(query.toLowerCase()) && !hasGrant('group', group.id)
+			)
 		: [];
 
-	let selectedGroup = {};
-	let selectedUsers = {};
+	$: filteredTeams = teams.filter(
+		(team) => team.name.toLowerCase().includes(query.toLowerCase()) && !hasGrant('team', team.id)
+	);
+
+	$: filteredUsers = (users ?? []).filter(
+		(user) => !hasGrant('user', user.id) && (includeSessionUser || user?.id !== $_user?.id)
+	);
+
+	let selectedGroup: Record<string, any> = {};
+	let selectedUsers: Record<string, any> = {};
+
+	const toggleUser = (user: { id: string; [key: string]: any }) => {
+		if (userIds.includes(user.id)) {
+			userIds = userIds.filter((id) => id !== user.id);
+			delete selectedUsers[user.id];
+		} else {
+			userIds = [...userIds, user.id];
+			selectedUsers[user.id] = user;
+		}
+	};
+
+	const toggleTeam = (team: Team) => {
+		teamIds = teamIds.includes(team.id)
+			? teamIds.filter((id) => id !== team.id)
+			: [...teamIds, team.id];
+	};
+
+	const toggleGroup = (group: { id: string; [key: string]: any }) => {
+		if ((groupIds ?? []).includes(group.id)) {
+			groupIds = groupIds.filter((id) => id !== group.id);
+			delete selectedGroup[group.id];
+		} else {
+			groupIds = [...groupIds, group.id];
+			selectedGroup[group.id] = group;
+		}
+	};
 
 	let page = 1;
-	let users = null;
-	let total = null;
+	let users: any[] | null = null;
+	let total: number | null = null;
 
 	let query = '';
+	let searchDebounceTimer: ReturnType<typeof setTimeout>;
+	let searchController: AbortController;
 	let orderBy = 'name'; // default sort key
 	let direction = 'asc'; // default sort order
 
 	const getUserList = async () => {
+		searchController?.abort();
+		searchController = new AbortController();
+		const { signal } = searchController;
 		try {
-			const res = await searchUsers(localStorage.token, query, orderBy, direction, page).catch(
-				(error) => {
-					toast.error(`${error}`);
-					return null;
-				}
-			);
+			const res = await searchUsers(
+				localStorage.token,
+				query,
+				orderBy,
+				direction,
+				page,
+				signal
+			).catch((error) => {
+				if (!signal.aborted) toast.error(`${error}`);
+				return null;
+			});
 
-			if (res) {
+			if (res && !signal.aborted) {
 				users = res.users;
 				total = res.total;
 			}
@@ -60,15 +129,48 @@
 		}
 	};
 
-	$: if (page !== null && query !== null && orderBy !== null && direction !== null) {
+	const handleSearchInput = () => {
+		searchController?.abort();
+		clearTimeout(searchDebounceTimer);
+		searchDebounceTimer = setTimeout(() => {
+			if (includeUsers) {
+				if (page !== 1) {
+					page = 1;
+				} else {
+					getUserList();
+				}
+			}
+		}, 300);
+	};
+
+	onDestroy(() => {
+		searchController?.abort();
+		clearTimeout(searchDebounceTimer);
+	});
+
+	$: if (includeUsers && page !== null && orderBy !== null && direction !== null) {
 		getUserList();
+	} else if (!includeUsers) {
+		searchController?.abort();
+		users = [];
+		total = 0;
 	}
 
 	onMount(async () => {
-		groups = await getGroups(localStorage.token, true);
+		teams =
+			includeTeams && $config?.features?.enable_teams
+				? await getTeams(localStorage.token).catch(() => [])
+				: [];
+		groups = includeGroups
+			? await getGroups(localStorage.token, true).catch((error) => {
+					console.error(error);
+					return [];
+				})
+			: [];
+
 		if (userIds.length > 0) {
 			userIds.forEach(async (id) => {
-				const res = await getUserById(localStorage.token, id).catch((error) => {
+				const res = await getUserInfoById(localStorage.token, id).catch((error) => {
 					console.error(error);
 					return null;
 				});
@@ -86,9 +188,31 @@
 			<Spinner className="size-5" />
 		</div>
 	{:else}
+		{#if teamIds.length > 0}
+			<div class="mx-1 mb-1.5">
+				<div class="text-xs text-base-500 mx-0.5 mb-1">
+					{teamIds.length}
+					{$i18n.t('teams')}
+				</div>
+				<div class="flex gap-1 flex-wrap">
+					{#each teams.filter((team) => teamIds.includes(team.id)) as team (team.id)}
+						<button
+							type="button"
+							class="inline-flex items-center gap-1 px-2 py-1 bg-base-100/50 dark:bg-base-850 rounded-lg text-xs"
+							on:click={() => toggleTeam(team)}
+						>
+							<TeamIcon {team} className="size-3.5" />
+							{team.name}
+							<XMark className="size-3" />
+						</button>
+					{/each}
+				</div>
+			</div>
+		{/if}
+
 		{#if groupIds.length > 0}
 			<div class="mx-1 mb-1.5">
-				<div class="text-xs text-gray-500 mx-0.5 mb-1">
+				<div class="text-xs text-base-500 mx-0.5 mb-1">
 					{groupIds.length}
 					{$i18n.t('groups')}
 				</div>
@@ -97,7 +221,7 @@
 						{#if selectedGroup[id]}
 							<button
 								type="button"
-								class="inline-flex items-center space-x-1 px-2 py-1 bg-gray-100/50 dark:bg-gray-850 rounded-lg text-xs"
+								class="inline-flex items-center space-x-1 px-2 py-1 bg-base-100/50 dark:bg-base-850 rounded-lg text-xs"
 								on:click={() => {
 									groupIds = groupIds.filter((gid) => gid !== id);
 									delete selectedGroup[id];
@@ -105,7 +229,7 @@
 							>
 								<div>
 									{selectedGroup[id].name}
-									<span class="text-xs text-gray-500">{selectedGroup[id].member_count}</span>
+									<span class="text-xs text-base-500">{selectedGroup[id].member_count}</span>
 								</div>
 
 								<div>
@@ -120,7 +244,7 @@
 
 		{#if userIds.length > 0}
 			<div class="mx-1 mb-1.5">
-				<div class="text-xs text-gray-500 mx-0.5 mb-1">
+				<div class="text-xs text-base-500 mx-0.5 mb-1">
 					{userIds.length}
 					{$i18n.t('users')}
 				</div>
@@ -129,7 +253,7 @@
 						{#if selectedUsers[id]}
 							<button
 								type="button"
-								class="inline-flex items-center space-x-1 px-2 py-1 bg-gray-100/50 dark:bg-gray-850 rounded-lg text-xs"
+								class="inline-flex items-center space-x-1 px-2 py-1 bg-base-100/50 dark:bg-base-850 rounded-lg text-xs"
 								on:click={() => {
 									userIds = userIds.filter((uid) => uid !== id);
 									delete selectedUsers[id];
@@ -149,116 +273,169 @@
 			</div>
 		{/if}
 
-		<div class="flex gap-1 mb-1">
-			<div class=" flex w-full space-x-2">
-				<div class="flex flex-1">
-					<div class=" self-center ml-1 mr-3">
-						<svg
-							xmlns="http://www.w3.org/2000/svg"
-							viewBox="0 0 20 20"
-							fill="currentColor"
-							class="w-4 h-4"
+		{#if appIds.length > 0}
+			<div class="mx-1 mb-1.5">
+				<div class="text-xs text-base-500 mx-0.5 mb-1">{appIds.length} {$i18n.t('Apps')}</div>
+				<div class="flex gap-1 flex-wrap">
+					{#each apps.filter((app) => appIds.includes(app.id)) as app (app.id)}
+						<button
+							type="button"
+							class="inline-flex items-center space-x-1 px-2 py-1 bg-base-100/50 dark:bg-base-850 rounded-lg text-xs"
+							on:click={() => (appIds = appIds.filter((id) => id !== app.id))}
 						>
-							<path
-								fill-rule="evenodd"
-								d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.452 4.391l3.328 3.329a.75.75 0 11-1.06 1.06l-3.329-3.328A7 7 0 012 9z"
-								clip-rule="evenodd"
-							/>
-						</svg>
-					</div>
-					<input
-						class=" w-full text-sm pr-4 py-1 rounded-r-xl outline-hidden bg-transparent"
-						bind:value={query}
-						placeholder={$i18n.t('Search')}
-					/>
+							<span>{app.name}</span><XMark className="size-3" />
+						</button>
+					{/each}
 				</div>
 			</div>
+		{/if}
+		<div class="mb-1 flex items-center gap-1.5 px-1 py-1 text-base-400">
+			<Search className="size-3.5 shrink-0" />
+			<div class="sr-only" aria-live="polite" aria-atomic="true">
+				{#if query && users !== null}
+					{(includeUsers ? filteredUsers.length : 0) +
+						(includeGroups ? filteredGroups.length : 0) +
+						filteredTeams.length +
+						filteredApps.length ===
+					0
+						? $i18n.t('No users were found.')
+						: (includeUsers ? filteredUsers.length : 0) +
+									(includeGroups ? filteredGroups.length : 0) +
+									filteredTeams.length +
+									filteredApps.length ===
+							  1
+							? $i18n.t('1 item')
+							: $i18n.t('{{count}} items', {
+									count:
+										(includeUsers ? filteredUsers.length : 0) +
+										(includeGroups ? filteredGroups.length : 0) +
+										filteredTeams.length +
+										filteredApps.length
+								})}
+				{/if}
+			</div>
+			<input
+				class="min-w-0 flex-1 border-0 bg-transparent p-0 text-xs text-base-900 shadow-none outline-none placeholder:text-base-400 focus:ring-0 dark:text-base-100"
+				bind:value={query}
+				on:input={handleSearchInput}
+				placeholder={$i18n.t('Search')}
+				aria-label={$i18n.t('Search')}
+			/>
 		</div>
 
-		{#if users.length > 0}
+		{#if (includeUsers && filteredUsers.length > 0) || (includeGroups && filteredGroups.length > 0) || filteredTeams.length > 0 || filteredApps.length > 0}
 			<div class="scrollbar-hidden relative whitespace-nowrap w-full max-w-full">
-				<div class=" text-sm text-left text-gray-500 dark:text-gray-400 w-full max-w-full">
+				<div class=" text-sm text-start text-base-500 dark:text-base-400 w-full max-w-full">
 					<div class="w-full max-h-96 overflow-y-auto rounded-lg">
+						{#if filteredTeams.length > 0}
+							<div class="text-xs text-base-500 mb-1 mx-1">
+								{$i18n.t('Teams')}
+							</div>
+
+							<div class="mb-3">
+								{#each filteredTeams as team (team.id)}
+									<div class="text-xs flex items-center justify-between w-full">
+										<button
+											type="button"
+											class="px-3 py-1.5 font-normal text-base-900 dark:text-base-0 flex-1 min-w-0"
+											on:click={() => toggleTeam(team)}
+										>
+											<div class="flex items-center gap-2">
+												<TeamIcon {team} />
+												<span class="truncate">{team.name}</span>
+												<span class="text-base-500">{team.member_count}</span>
+											</div>
+										</button>
+										<div class="px-3 py-1">
+											<div class=" translate-y-0.5">
+												<Checkbox
+													ariaLabel={team.name}
+													on:change={() => toggleTeam(team)}
+													state={teamIds.includes(team.id) ? 'checked' : 'unchecked'}
+												/>
+											</div>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
+
 						{#if includeGroups && filteredGroups.length > 0}
-							<div class="text-xs text-gray-500 mb-1 mx-1">
+							<div class="text-xs text-base-500 mb-1 mx-1">
 								{$i18n.t('Groups')}
 							</div>
 
 							<div class="mb-3">
 								{#each filteredGroups as group, groupIdx (group.id)}
-									<button
-										class=" dark:border-gray-850 text-xs flex items-center justify-between w-full"
-										type="button"
-										on:click={() => {
-											if ((groupIds ?? []).includes(group.id)) {
-												groupIds = groupIds.filter((id) => id !== group.id);
-												delete selectedGroup[group.id];
-											} else {
-												groupIds = [...groupIds, group.id];
-												selectedGroup[group.id] = group;
-											}
-										}}
+									<div
+										class=" dark:border-base-850 text-xs flex items-center justify-between w-full"
 									>
-										<div class="px-3 py-1.5 font-medium text-gray-900 dark:text-white flex-1">
+										<button
+											type="button"
+											class="px-3 py-1.5 font-normal text-base-900 dark:text-base-0 flex-1 min-w-0"
+											on:click={() => toggleGroup(group)}
+										>
 											<div class="flex items-center gap-2">
-												<Tooltip content={group.name} placement="top-start">
-													<div class="font-medium truncate flex items-center gap-1">
-														{group.name} <span class="text-gray-500">{group.member_count}</span>
+												<Tooltip
+													content={group.name}
+													placement="top-start"
+													className="flex min-w-0"
+												>
+													<div class="font-normal flex min-w-0 items-center gap-1">
+														<span class="truncate">{group.name}</span>
+														<span class="shrink-0 text-base-500">{group.member_count}</span>
 													</div>
 												</Tooltip>
 											</div>
-										</div>
+										</button>
 
 										<div class="px-3 py-1">
 											<div class=" translate-y-0.5">
 												<Checkbox
+													ariaLabel={group.name}
+													on:change={() => toggleGroup(group)}
 													state={(groupIds ?? []).includes(group.id) ? 'checked' : 'unchecked'}
 												/>
 											</div>
 										</div>
-									</button>
+									</div>
 								{/each}
 							</div>
 						{/if}
 
-						<div class="text-xs text-gray-500 mb-1 mx-1">
-							{$i18n.t('Users')}
-						</div>
+						{#if includeUsers && filteredUsers.length > 0}
+							<div class="text-xs text-base-500 mb-1 mx-1">
+								{$i18n.t('Users')}
+							</div>
 
-						<div>
-							{#each users as user, userIdx (user.id)}
-								{#if user?.id !== $_user?.id}
-									<button
-										class=" dark:border-gray-850 text-xs flex items-center justify-between w-full"
-										type="button"
-										on:click={() => {
-											if ((userIds ?? []).includes(user.id)) {
-												userIds = userIds.filter((id) => id !== user.id);
-												delete selectedUsers[user.id];
-											} else {
-												userIds = [...userIds, user.id];
-												selectedUsers[user.id] = user;
-											}
-										}}
+							<div>
+								{#each filteredUsers as user (user.id)}
+									<div
+										class=" dark:border-base-850 text-xs flex items-center justify-between w-full"
 									>
-										<div class="px-3 py-1.5 font-medium text-gray-900 dark:text-white flex-1">
+										<div
+											class="px-3 py-1 font-normal text-base-900 dark:text-base-0 flex-1 min-w-0"
+										>
 											<div class="flex items-center gap-2">
 												<ProfilePreview {user} side="right" align="center" sideOffset={6}>
 													<img
 														class="rounded-2xl w-6 h-6 object-cover flex-shrink-0"
 														src={`${WEBUI_API_BASE_URL}/users/${user.id}/profile/image`}
-														alt="user"
+														alt=""
 													/>
 												</ProfilePreview>
-												<Tooltip content={user.email} placement="top-start">
-													<div class="font-medium truncate">{user.name}</div>
-												</Tooltip>
+												<button
+													type="button"
+													class="min-w-0 truncate text-start font-normal"
+													aria-pressed={userIds.includes(user.id)}
+													on:click={() => toggleUser(user)}>{user.name}</button
+												>
 
 												{#if user?.is_active}
 													<div>
 														<span class="relative flex size-1.5">
 															<span
-																class="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-400 opacity-75"
+																class="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-green-400 opacity-75"
 															></span>
 															<span class="relative inline-flex size-1.5 rounded-full bg-green-500"
 															></span>
@@ -271,21 +448,70 @@
 										<div class="px-3 py-1">
 											<div class=" translate-y-0.5">
 												<Checkbox
+													ariaLabel={user.name || user.email || user.id}
+													on:change={() => toggleUser(user)}
 													state={(userIds ?? []).includes(user.id) ? 'checked' : 'unchecked'}
 												/>
 											</div>
 										</div>
-									</button>
-								{/if}
-							{/each}
-						</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
+
+						{#if filteredApps.length > 0}
+							<div class="text-xs text-base-500 mb-1 mx-1 mt-3">{$i18n.t('Apps')}</div>
+							<div>
+								{#each filteredApps as app (app.id)}
+									<div class="text-xs flex items-center justify-between w-full">
+										<button
+											type="button"
+											class="px-3 py-1.5 font-normal text-base-900 dark:text-base-0 flex-1 min-w-0"
+											on:click={() =>
+												(appIds = appIds.includes(app.id)
+													? appIds.filter((id) => id !== app.id)
+													: [...appIds, app.id])}
+										>
+											<div class="flex items-center gap-2">
+												<div
+													class="size-6 rounded-lg bg-base-100 dark:bg-base-850 flex items-center justify-center shrink-0"
+												>
+													{#if app.data.manifest.profile_image_url}
+														<ProfileImage
+															src={app.data.manifest.profile_image_url}
+															allowExternal
+															className="size-6 rounded-lg!"
+														/>
+													{:else}<Grid className="size-3.5" />{/if}
+												</div>
+												<span class="truncate">{app.name}</span>
+											</div>
+										</button>
+										<div class="px-3 py-1">
+											<Checkbox
+												ariaLabel={app.name}
+												state={appIds.includes(app.id) ? 'checked' : 'unchecked'}
+												on:change={() =>
+													(appIds = appIds.includes(app.id)
+														? appIds.filter((id) => id !== app.id)
+														: [...appIds, app.id])}
+											/>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
 					</div>
 				</div>
 			</div>
 		{:else}
-			<div class="text-gray-500 text-xs text-center py-5 px-10">
+			<div class="text-base-500 text-xs text-center py-5 px-10">
 				{$i18n.t('No users were found.')}
 			</div>
+		{/if}
+
+		{#if pagination && includeUsers && total > 30}
+			<Pagination bind:page count={total} perPage={30} />
 		{/if}
 	{/if}
 </div>

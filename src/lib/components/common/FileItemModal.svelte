@@ -1,43 +1,68 @@
 <script lang="ts">
 	import type { WorkBook } from 'xlsx';
+	import ExcelPreview from './ExcelPreview.svelte';
 
 	import { getContext, onMount, tick } from 'svelte';
 
-	import { formatFileSize, getLineCount } from '$lib/utils';
+	import { formatFileSize, getLineCount, safeLinkUrl } from '$lib/utils';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
+	import { settings } from '$lib/stores';
 	import { getKnowledgeById } from '$lib/apis/knowledge';
 	import { getFileById, getFileContentById } from '$lib/apis/files';
 
 	import CodeBlock from '$lib/components/chat/Messages/CodeBlock.svelte';
-	import Markdown from '$lib/components/chat/Messages/Markdown.svelte';
+	import MarkdownDocument from '$lib/components/chat/FileNav/MarkdownDocument.svelte';
 
-	const i18n = getContext('i18n');
+	const i18n: any = getContext('i18n');
+
+	const CONTENT_PREVIEW_LIMIT = 10000;
+	let expandedContent = false;
 
 	import Modal from './Modal.svelte';
 	import XMark from '../icons/XMark.svelte';
-	import Switch from './Switch.svelte';
+	import FileContextSwitch from './FileContextSwitch.svelte';
 	import Tooltip from './Tooltip.svelte';
 	import dayjs from 'dayjs';
 	import Spinner from './Spinner.svelte';
+	import PDFViewer from './PDFViewer.svelte';
+	import PanzoomContainer from './PanzoomContainer.svelte';
+	import DocxPreview from './DocxPreview.svelte';
+	import PptxPreview from './PptxPreview.svelte';
+	import Reset from '../icons/Reset.svelte';
 
-	export let item;
+	export let item: any;
 	export let show = false;
 	export let edit = false;
 
-	let enableFullContent = false;
 	let loading = false;
+	let externalKnowledge = false;
 
 	let isPDF = false;
 	let isAudio = false;
+	let isImage = false;
 	let isExcel = false;
+	let isDocx = false;
+	let isPptx = false;
 
 	let selectedTab = '';
 	let excelWorkbook: WorkBook | null = null;
-	let excelSheetNames: string[] = [];
 	let selectedSheet = '';
-	let excelHtml = '';
-	let excelError = '';
+	let excelError = false;
 	let rowCount = 0;
+
+	// DOCX state
+	let docxData: ArrayBuffer | null = null;
+	let docxError = false;
+
+	// PPTX state
+	let pptxSlides: string[] = [];
+	let pptxCurrentSlide = 0;
+	let pptxError = false;
+
+	let panzoomRef: PanzoomContainer;
+	const resetImageView = () => {
+		panzoomRef?.reset();
+	};
 
 	$: isPDF =
 		item?.meta?.content_type === 'application/pdf' ||
@@ -45,7 +70,7 @@
 
 	$: isMarkdown =
 		item?.meta?.content_type === 'text/markdown' ||
-		(item?.name && item?.name.toLowerCase().endsWith('.md'));
+		(item?.name && /\.(md|markdown|mdx)$/i.test(item.name));
 
 	$: isCode =
 		item?.name &&
@@ -78,6 +103,18 @@
 		(item?.name && item?.name.toLowerCase().endsWith('.m4a')) ||
 		(item?.name && item?.name.toLowerCase().endsWith('.webm'));
 
+	$: isImage =
+		(item?.meta?.content_type ?? '').startsWith('image/') ||
+		(item?.name &&
+			(item.name.toLowerCase().endsWith('.png') ||
+				item.name.toLowerCase().endsWith('.jpg') ||
+				item.name.toLowerCase().endsWith('.jpeg') ||
+				item.name.toLowerCase().endsWith('.gif') ||
+				item.name.toLowerCase().endsWith('.webp') ||
+				item.name.toLowerCase().endsWith('.svg') ||
+				item.name.toLowerCase().endsWith('.bmp') ||
+				item.name.toLowerCase().endsWith('.ico')));
+
 	$: isExcel =
 		item?.meta?.content_type === 'application/vnd.ms-excel' ||
 		item?.meta?.content_type ===
@@ -89,48 +126,63 @@
 				item.name.toLowerCase().endsWith('.xlsx') ||
 				item.name.toLowerCase().endsWith('.csv')));
 
+	$: isDocx =
+		item?.meta?.content_type ===
+			'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+		(item?.name && item.name.toLowerCase().endsWith('.docx'));
+
+	$: isPptx =
+		item?.meta?.content_type ===
+			'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+		(item?.name && item.name.toLowerCase().endsWith('.pptx'));
+
 	const loadExcelContent = async () => {
 		try {
-			excelError = '';
-			const [arrayBuffer, { read }] = await Promise.all([
+			excelError = false;
+			const [arrayBuffer, { readExcelWorkbook }] = await Promise.all([
 				getFileContentById(item.id),
-				import('xlsx')
+				import('$lib/utils/excelToTable')
 			]);
-			excelWorkbook = read(arrayBuffer, { type: 'array' });
-			excelSheetNames = excelWorkbook.SheetNames;
-
-			if (excelSheetNames.length > 0) {
-				selectedSheet = excelSheetNames[0];
-				await renderExcelSheet();
-			}
+			const workbook = await readExcelWorkbook(arrayBuffer);
+			selectedSheet = workbook.SheetNames[0] ?? '';
+			excelWorkbook = workbook;
 		} catch (error) {
 			console.error('Error loading Excel/CSV file:', error);
-			excelError = $i18n.t('Failed to load Excel/CSV file. Please try downloading it instead.');
+			excelError = true;
 		}
 	};
 
-	const renderExcelSheet = async () => {
-		if (!excelWorkbook || !selectedSheet) return;
-
-		const worksheet = excelWorkbook.Sheets[selectedSheet];
-		// Calculate row count
-		const XLSX = await import('xlsx');
-		const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:A1');
-		rowCount = range.e.r - range.s.r + 1;
-
-		excelHtml = XLSX.utils.sheet_to_html(worksheet, {
-			id: 'excel-table',
-			editable: false,
-			header: ''
-		});
+	const loadDocxContent = async () => {
+		try {
+			docxError = false;
+			docxData = await getFileContentById(item.id);
+		} catch (error) {
+			console.error('Error loading DOCX file:', error);
+			docxError = true;
+		}
 	};
 
-	$: if (selectedSheet && excelWorkbook) {
-		renderExcelSheet();
-	}
+	const loadPptxContent = async () => {
+		try {
+			pptxError = false;
+			const [arrayBuffer, { pptxToImages }] = await Promise.all([
+				getFileContentById(item.id),
+				import('$lib/utils/pptxToHtml')
+			]);
+			const result = await pptxToImages(arrayBuffer);
+			pptxSlides = result.images;
+			pptxCurrentSlide = 0;
+		} catch (error) {
+			console.error('Error loading PPTX file:', error);
+			pptxError = true;
+		}
+	};
 
 	const loadContent = async () => {
 		selectedTab = '';
+		expandedContent = false;
+		docxData = null;
+		externalKnowledge = false;
 		if (item?.type === 'collection') {
 			loading = true;
 
@@ -141,6 +193,7 @@
 
 			if (knowledge) {
 				item.files = knowledge.files || [];
+				externalKnowledge = knowledge.meta?.source === 'external';
 			}
 			loading = false;
 		} else if (item?.type === 'file') {
@@ -159,6 +212,12 @@
 			if (isExcel) {
 				await loadExcelContent();
 			}
+			if (isDocx) {
+				await loadDocxContent();
+			}
+			if (isPptx) {
+				await loadPptxContent();
+			}
 
 			loading = false;
 		}
@@ -172,33 +231,26 @@
 
 	onMount(() => {
 		console.log(item);
-		if (item?.context === 'full') {
-			enableFullContent = true;
-		}
 	});
 </script>
 
-<Modal bind:show size="lg">
-	<div class="font-primary px-4.5 py-3.5 w-full flex flex-col justify-center dark:text-gray-400">
+<Modal ariaLabel={item?.name ?? $i18n.t('File')} bind:show size="lg">
+	<div class=" px-4 py-3 w-full flex flex-col justify-center dark:text-base-400">
 		<div class=" pb-2">
 			<div class="flex items-start justify-between">
 				<div>
-					<div class=" font-medium text-lg dark:text-gray-100">
+					<div class="text-sm font-medium dark:text-base-100">
 						<a
-							href="#"
+							href={item?.type === 'file'
+								? item?.url?.startsWith('http')
+									? item.url
+									: `${WEBUI_API_BASE_URL}/files/${item?.id ?? item?.tempId}/content`
+								: item?.type === 'collection' && item?.id
+									? `/workspace/knowledge/${item.id}`
+									: safeLinkUrl(item?.url)}
+							target="_blank"
+							rel="noreferrer"
 							class="hover:underline line-clamp-1"
-							on:click|preventDefault={() => {
-								if (!isPDF && item.url) {
-									window.open(
-										item.type === 'file'
-											? item?.url?.startsWith('http')
-												? item.url
-												: `${WEBUI_API_BASE_URL}/files/${item.url}/content`
-											: item.url,
-										'_blank'
-									);
-								}
-							}}
 						>
 							{item?.name ?? 'File'}
 						</a>
@@ -207,6 +259,7 @@
 
 				<div>
 					<button
+						aria-label={$i18n.t('Close')}
 						on:click={() => {
 							show = false;
 						}}
@@ -218,10 +271,10 @@
 
 			<div>
 				<div class="flex flex-col items-center md:flex-row gap-1 justify-between w-full">
-					<div class=" flex flex-wrap text-xs gap-1 text-gray-500">
+					<div class=" flex flex-wrap text-xs gap-1 text-base-500">
 						{#if item?.type === 'collection'}
 							{#if item?.type}
-								<div class="capitalize shrink-0">{item.type}</div>
+								<div class="capitalize shrink-0">{$i18n.t('Knowledge Base')}</div>
 								•
 							{/if}
 
@@ -232,7 +285,9 @@
 
 							{#if item?.created_at}
 								<div class="capitalize shrink-0">
-									{dayjs(item.created_at * 1000).format('LL')}
+									{dayjs(item.created_at * 1000)
+										.locale($i18n.language)
+										.format('LL')}
 								</div>
 							{/if}
 						{/if}
@@ -267,31 +322,9 @@
 						{/if}
 					</div>
 
-					{#if edit}
+					{#if edit && !loading}
 						<div class=" self-end">
-							<Tooltip
-								content={enableFullContent
-									? $i18n.t(
-											'Inject the entire content as context for comprehensive processing, this is recommended for complex queries.'
-										)
-									: $i18n.t(
-											'Default to segmented retrieval for focused and relevant content extraction, this is recommended for most cases.'
-										)}
-							>
-								<div class="flex items-center gap-1.5 text-xs">
-									{#if enableFullContent}
-										{$i18n.t('Using Entire Document')}
-									{:else}
-										{$i18n.t('Using Focused Retrieval')}
-									{/if}
-									<Switch
-										bind:state={enableFullContent}
-										on:change={(e) => {
-											item.context = e.detail ? 'full' : undefined;
-										}}
-									/>
-								</div>
-							</Tooltip>
+							<FileContextSwitch bind:item {externalKnowledge} />
 						</div>
 					{/if}
 				</div>
@@ -312,14 +345,14 @@
 					</div>
 				{/if}
 
-				{#if isAudio || isPDF || isExcel || isCode || isMarkdown}
+				{#if isAudio || isPDF || isExcel || isCode || isMarkdown || isDocx || isPptx}
 					<div
-						class="flex mb-2.5 scrollbar-none overflow-x-auto w-full border-b border-gray-50 dark:border-gray-850/30 text-center text-sm font-medium bg-transparent dark:text-gray-200"
+						class="flex mb-2.5 scrollbar-none overflow-x-auto w-full border-b border-base-50 dark:border-base-850/30 text-center text-sm font-normal bg-transparent dark:text-base-200"
 					>
 						<button
 							class="min-w-fit py-1.5 px-4 border-b {selectedTab === ''
 								? ' '
-								: ' border-transparent text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition"
+								: ' border-transparent text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition"
 							type="button"
 							on:click={() => {
 								selectedTab = '';
@@ -329,7 +362,7 @@
 						<button
 							class="min-w-fit py-1.5 px-4 border-b {selectedTab === 'preview'
 								? ' '
-								: ' border-transparent text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition"
+								: ' border-transparent text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition"
 							type="button"
 							on:click={() => {
 								selectedTab = 'preview';
@@ -338,15 +371,90 @@
 					</div>
 				{/if}
 
-				{#if selectedTab === ''}
+				{#if isImage}
+					<div class="relative w-full max-h-[70vh] overflow-hidden">
+						<div class="absolute top-2 end-2 z-10">
+							<Tooltip content={$i18n.t('Reset view')}>
+								<button
+									aria-label={$i18n.t('Reset view')}
+									class="p-1.5 rounded-lg bg-base-0/80 dark:bg-base-850/80 backdrop-blur-sm shadow-sm hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400"
+									on:click={resetImageView}
+								>
+									<Reset className="size-4" />
+								</button>
+							</Tooltip>
+						</div>
+						<PanzoomContainer bind:this={panzoomRef}>
+							<img
+								src={`${WEBUI_API_BASE_URL}/files/${item.id}/content`}
+								alt={item?.name ?? 'Image'}
+								class="w-full object-contain rounded-lg"
+								loading="lazy"
+								draggable="false"
+							/>
+						</PanzoomContainer>
+					</div>
+				{:else if selectedTab === ''}
 					{#if item?.file?.data}
-						<div class="max-h-96 overflow-scroll scrollbar-hidden text-xs whitespace-pre-wrap">
-							{(item?.file?.data?.content ?? '').trim() || 'No content'}
-						</div>
+						{@const rawContent = (item?.file?.data?.content ?? '').trim() || $i18n.t('No content')}
+						{@const isTruncated =
+							($settings?.renderMarkdownInPreviews ?? true) &&
+							rawContent.length > CONTENT_PREVIEW_LIMIT &&
+							!expandedContent}
+						{#if $settings?.renderMarkdownInPreviews ?? true}
+							<div class="max-h-96 overflow-scroll scrollbar-hidden">
+								<MarkdownDocument
+									content={isTruncated ? rawContent.slice(0, CONTENT_PREVIEW_LIMIT) : rawContent}
+									id="file-preview"
+								/>
+							</div>
+							{#if isTruncated}
+								<button
+									class="mt-1 text-xs text-base-500 hover:text-base-700 dark:hover:text-base-300 transition"
+									on:click={() => {
+										expandedContent = true;
+									}}
+								>
+									{$i18n.t('Show all ({{COUNT}} characters)', {
+										COUNT: rawContent.length.toLocaleString()
+									})}
+								</button>
+							{/if}
+						{:else}
+							<div class="max-h-96 overflow-scroll scrollbar-hidden text-xs whitespace-pre-wrap">
+								{rawContent}
+							</div>
+						{/if}
 					{:else if item?.content}
-						<div class="max-h-96 overflow-scroll scrollbar-hidden text-xs whitespace-pre-wrap">
-							{(item?.content ?? '').trim() || 'No content'}
-						</div>
+						{@const rawContent = (item?.content ?? '').trim() || $i18n.t('No content')}
+						{@const isTruncated =
+							($settings?.renderMarkdownInPreviews ?? true) &&
+							rawContent.length > CONTENT_PREVIEW_LIMIT &&
+							!expandedContent}
+						{#if $settings?.renderMarkdownInPreviews ?? true}
+							<div class="max-h-96 overflow-scroll scrollbar-hidden">
+								<MarkdownDocument
+									content={isTruncated ? rawContent.slice(0, CONTENT_PREVIEW_LIMIT) : rawContent}
+									id="file-preview-content"
+								/>
+							</div>
+							{#if isTruncated}
+								<button
+									class="mt-1 text-xs text-base-500 hover:text-base-700 dark:hover:text-base-300 transition"
+									on:click={() => {
+										expandedContent = true;
+									}}
+								>
+									{$i18n.t('Show all ({{COUNT}} characters)', {
+										COUNT: rawContent.length.toLocaleString()
+									})}
+								</button>
+							{/if}
+						{:else}
+							<div class="max-h-96 overflow-scroll scrollbar-hidden text-xs whitespace-pre-wrap">
+								{rawContent}
+							</div>
+						{/if}
 					{/if}
 				{:else if selectedTab === 'preview'}
 					{#if isAudio}
@@ -357,42 +465,21 @@
 							playsinline
 						/>
 					{:else if isPDF}
-						<iframe
-							title={item?.name}
-							src={`${WEBUI_API_BASE_URL}/files/${item.id}/content`}
-							class="w-full h-[70vh] border-0 rounded-lg"
+						<PDFViewer
+							url={`${WEBUI_API_BASE_URL}/files/${item.id}/content`}
+							className="w-full h-[70vh] border-0 rounded-lg"
 						/>
 					{:else if isExcel}
 						{#if excelError}
 							<div class="text-red-500 text-sm p-4">
-								{excelError}
+								{$i18n.t('Failed to load Excel/CSV file. Please try downloading it instead.')}
 							</div>
 						{:else}
-							{#if excelSheetNames.length > 1}
-								<div
-									class="flex mb-2.5 scrollbar-none overflow-x-auto w-full border-b border-gray-50 dark:border-gray-850/30 text-center text-sm font-medium bg-transparent dark:text-gray-200"
-								>
-									{#each excelSheetNames as sheetName}
-										<button
-											class="min-w-fit py-1.5 px-4 border-b {selectedSheet === sheetName
-												? ' '
-												: ' border-transparent text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition"
-											type="button"
-											on:click={() => {
-												selectedSheet = sheetName;
-											}}>{sheetName}</button
-										>
-									{/each}
-								</div>
-							{/if}
-
-							{#if excelHtml}
-								<div class="excel-table-container overflow-auto max-h-[60vh]">
-									{@html excelHtml}
-								</div>
-							{:else}
-								<div class="text-gray-500 text-sm p-4">No content available</div>
-							{/if}
+							<div class="h-[60vh]">
+								{#if excelWorkbook}
+									<ExcelPreview workbook={excelWorkbook} bind:selectedSheet bind:rowCount />
+								{/if}
+							</div>
 						{/if}
 					{:else if isCode}
 						<div class="max-h-[60vh] overflow-scroll scrollbar-hidden text-sm relative">
@@ -406,14 +493,36 @@
 							/>
 						</div>
 					{:else if isMarkdown}
-						<div
-							class="max-h-[60vh] overflow-scroll scrollbar-hidden text-sm prose dark:prose-invert max-w-full"
-						>
-							<Markdown content={item.file.data.content} id="markdown-viewer" />
+						<div class="max-h-[60vh] overflow-scroll scrollbar-hidden">
+							<MarkdownDocument content={item.file.data.content} id="markdown-viewer" />
 						</div>
+					{:else if isDocx}
+						{#if docxError}
+							<div class="text-red-500 text-sm p-4">
+								{$i18n.t('Failed to load DOCX file. Please try downloading it instead.')}
+							</div>
+						{:else if docxData}
+							<DocxPreview data={docxData} className="h-[60vh]" />
+						{:else}
+							<div class="text-base-500 text-sm p-4">{$i18n.t('No content available')}</div>
+						{/if}
+					{:else if isPptx}
+						{#if pptxError}
+							<div class="text-red-500 text-sm p-4">
+								{$i18n.t('Failed to load PPTX file. Please try downloading it instead.')}
+							</div>
+						{:else if pptxSlides.length > 0}
+							<PptxPreview
+								slides={pptxSlides}
+								bind:currentSlide={pptxCurrentSlide}
+								className="h-[60vh]"
+							/>
+						{:else}
+							<div class="text-base-500 text-sm p-4">{$i18n.t('No content available')}</div>
+						{/if}
 					{:else}
 						<div class="max-h-96 overflow-scroll scrollbar-hidden text-xs whitespace-pre-wrap">
-							{(item?.file?.data?.content ?? '').trim() || 'No content'}
+							{(item?.file?.data?.content ?? '').trim() || $i18n.t('No content')}
 						</div>
 					{/if}
 				{/if}
@@ -427,50 +536,8 @@
 </Modal>
 
 <style>
-	:global(.excel-table-container table) {
-		width: 100%;
-		border-collapse: collapse;
-		font-size: 0.875rem;
-		line-height: 1.25rem;
-	}
-
-	:global(.excel-table-container table td),
-	:global(.excel-table-container table th) {
-		border-width: 1px;
-		border-style: solid;
-		border-color: var(--color-gray-300, #cdcdcd);
-		padding: 0.5rem 0.75rem;
-		text-align: left;
-	}
-
-	:global(.dark .excel-table-container table td),
-	:global(.dark .excel-table-container table th) {
-		border-color: var(--color-gray-600, #676767);
-	}
-
-	:global(.excel-table-container table th) {
-		background-color: var(--color-gray-100, #ececec);
-		font-weight: 600;
-	}
-
-	:global(.dark .excel-table-container table th) {
-		background-color: var(--color-gray-800, #333);
-		color: var(--color-gray-100, #ececec);
-	}
-
-	:global(.excel-table-container table tr:nth-child(even)) {
-		background-color: var(--color-gray-50, #f9f9f9);
-	}
-
-	:global(.dark .excel-table-container table tr:nth-child(even)) {
-		background-color: rgba(38, 38, 38, 0.5);
-	}
-
-	:global(.excel-table-container table tr:hover) {
-		background-color: var(--color-gray-100, #ececec);
-	}
-
-	:global(.dark .excel-table-container table tr:hover) {
-		background-color: rgba(51, 51, 51, 0.5);
+	audio::-webkit-media-controls-enclosure,
+	audio::-webkit-media-controls-panel {
+		background-color: transparent;
 	}
 </style>

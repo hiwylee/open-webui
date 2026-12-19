@@ -1,18 +1,15 @@
 <script lang="ts">
-	import { DropdownMenu } from 'bits-ui';
-	import { createEventDispatcher, getContext, onMount } from 'svelte';
+	import { getContext } from 'svelte';
 
-	import { showSettings, mobile, showSidebar, user } from '$lib/stores';
-	import { fade, slide } from 'svelte/transition';
-
-	import PencilSquare from '../icons/PencilSquare.svelte';
-	import ChatBubbleOval from '../icons/ChatBubbleOval.svelte';
+	import Dropdown from '$lib/components/common/Dropdown.svelte';
+	import DropdownMenu from '$lib/components/common/DropdownMenu.svelte';
 	import Sparkles from '../icons/Sparkles.svelte';
+	import ChatBubbleOval from '../icons/ChatBubbleOval.svelte';
 
 	const i18n = getContext('i18n');
 
 	export let show = false;
-	export let className = 'max-w-[170px]';
+	export let className = 'max-w-[10.625rem]';
 
 	export let onEdit = () => {};
 	export let onChat = () => {};
@@ -20,44 +17,43 @@
 	export let onChange = () => {};
 </script>
 
-<DropdownMenu.Root bind:open={show} onOpenChange={onChange}>
-	<DropdownMenu.Trigger>
-		<slot />
-	</DropdownMenu.Trigger>
+<Dropdown
+	bind:show
+	align="end"
+	sideOffset={8}
+	onOpenChange={(state) => {
+		onChange(state);
+	}}
+>
+	<slot />
 
-	<slot name="content">
-		<DropdownMenu.Content
-			class="w-full {className} text-sm rounded-xl p-1 z-50 bg-white dark:bg-gray-850 dark:text-white shadow-lg font-primary"
-			sideOffset={8}
-			side="bottom"
-			align="end"
-			transition={(e) => fade(e, { duration: 100 })}
-		>
+	<div slot="content">
+		<DropdownMenu className="min-w-[10.625rem] ">
 			<button
-				class="flex rounded-md py-1.5 px-3 w-full hover:bg-gray-50 dark:hover:bg-gray-800 transition"
+				class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] transition hover:text-base-900 dark:hover:text-base-100"
 				on:click={async () => {
 					onEdit();
 					show = false;
 				}}
 			>
-				<div class=" self-center mr-2">
-					<Sparkles className="size-4" strokeWidth="2" />
+				<div class="self-center">
+					<Sparkles className="size-3.5" strokeWidth="2" />
 				</div>
 				<div class=" self-center truncate">{$i18n.t('Enhance')}</div>
 			</button>
 
 			<button
-				class="flex rounded-md py-1.5 px-3 w-full hover:bg-gray-50 dark:hover:bg-gray-800 transition"
+				class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] transition hover:text-base-900 dark:hover:text-base-100"
 				on:click={() => {
 					onChat();
 					show = false;
 				}}
 			>
-				<div class=" self-center mr-2">
-					<ChatBubbleOval className="size-4" strokeWidth="2" />
+				<div class="self-center">
+					<ChatBubbleOval className="size-3.5" strokeWidth="2" />
 				</div>
 				<div class=" self-center truncate">{$i18n.t('Chat')}</div>
 			</button>
-		</DropdownMenu.Content>
-	</slot>
-</DropdownMenu.Root>
+		</DropdownMenu>
+	</div>
+</Dropdown>

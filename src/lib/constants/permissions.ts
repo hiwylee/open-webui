@@ -4,12 +4,16 @@ export const DEFAULT_PERMISSIONS = {
 		knowledge: false,
 		prompts: false,
 		tools: false,
+		skills: false,
 		models_import: false,
 		models_export: false,
+		models_hidden: false,
 		prompts_import: false,
 		prompts_export: false,
 		tools_import: false,
-		tools_export: false
+		tools_export: false,
+		skills_import: false,
+		skills_export: false
 	},
 	sharing: {
 		models: false,
@@ -20,8 +24,24 @@ export const DEFAULT_PERMISSIONS = {
 		public_prompts: false,
 		tools: false,
 		public_tools: false,
+		skills: false,
+		public_skills: false,
 		notes: false,
-		public_notes: false
+		public_notes: false,
+		canvas: false,
+		public_canvas: false,
+		artifacts: false,
+		public_artifacts: false,
+		folders: false,
+		automations: false,
+		public_chats: false,
+		open_chats: false,
+		public_calendars: false
+	},
+	access_grants: {
+		allow_users: true,
+		allow_groups: true,
+		allow_teams: true
 	},
 	chat: {
 		controls: true,
@@ -29,6 +49,7 @@ export const DEFAULT_PERMISSIONS = {
 		system_prompt: true,
 		params: true,
 		file_upload: true,
+		web_upload: true,
 		delete: true,
 		delete_message: true,
 		continue_response: true,
@@ -37,23 +58,34 @@ export const DEFAULT_PERMISSIONS = {
 		edit: true,
 		share: true,
 		export: true,
+		import: true,
 		stt: true,
 		tts: true,
 		call: true,
 		multiple_models: true,
 		temporary: true,
+		side_chat: false,
 		temporary_enforced: false
 	},
 	features: {
 		api_keys: false,
 		notes: true,
+		canvas: true,
+		artifacts: true,
 		channels: true,
+		encrypted_channels: false,
+		teams: false,
 		folders: true,
-		direct_tool_servers: false,
 		web_search: true,
 		image_generation: true,
+		video_generation: false,
 		code_interpreter: true,
-		memories: true
+		memories: true,
+		subagents: true,
+		automations: false,
+		calendar: true,
+		webhooks: false,
+		tether: true
 	},
 	settings: {
 		interface: true

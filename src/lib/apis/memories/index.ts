@@ -1,9 +1,14 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
 
-export const getMemories = async (token: string) => {
+export const getMemories = async (token: string, folderId: string | null = null) => {
 	let error = null;
 
-	const res = await fetch(`${WEBUI_API_BASE_URL}/memories/`, {
+	const searchParams = new URLSearchParams();
+	if (folderId) {
+		searchParams.append('folder_id', folderId);
+	}
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/memories/?${searchParams.toString()}`, {
 		method: 'GET',
 		headers: {
 			Accept: 'application/json',
@@ -28,7 +33,13 @@ export const getMemories = async (token: string) => {
 	return res;
 };
 
-export const addNewMemory = async (token: string, content: string) => {
+export const addNewMemory = async (
+	token: string,
+	content: string,
+	type = 'user',
+	path = '',
+	folderId: string | null = null
+) => {
 	let error = null;
 
 	const res = await fetch(`${WEBUI_API_BASE_URL}/memories/add`, {
@@ -39,7 +50,10 @@ export const addNewMemory = async (token: string, content: string) => {
 			authorization: `Bearer ${token}`
 		},
 		body: JSON.stringify({
-			content: content
+			content: content,
+			type,
+			path,
+			folder_id: folderId
 		})
 	})
 		.then(async (res) => {
@@ -59,8 +73,15 @@ export const addNewMemory = async (token: string, content: string) => {
 	return res;
 };
 
-export const updateMemoryById = async (token: string, id: string, content: string) => {
+export const updateMemoryById = async (
+	token: string,
+	id: string,
+	content: string,
+	type?: string,
+	path?: string
+) => {
 	let error = null;
+	const body = { content, ...(type ? { type } : {}), ...(path !== undefined ? { path } : {}) };
 
 	const res = await fetch(`${WEBUI_API_BASE_URL}/memories/${id}/update`, {
 		method: 'POST',
@@ -69,9 +90,7 @@ export const updateMemoryById = async (token: string, id: string, content: strin
 			'Content-Type': 'application/json',
 			authorization: `Bearer ${token}`
 		},
-		body: JSON.stringify({
-			content: content
-		})
+		body: JSON.stringify(body)
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();

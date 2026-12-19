@@ -3,25 +3,35 @@
 
 	import { onMount, getContext, createEventDispatcher, onDestroy, tick } from 'svelte';
 	import * as FocusTrap from 'focus-trap';
+	import { settings } from '$lib/stores';
+	import { matchKeybinding, Shortcut } from '$lib/shortcuts';
 
-	const i18n = getContext('i18n');
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	const dispatch = createEventDispatcher();
 
 	import { fade } from 'svelte/transition';
 	import { flyAndScale } from '$lib/utils/transitions';
 	import { marked } from 'marked';
+	import SensitiveInput from './SensitiveInput.svelte';
+	import NativeSelect from './NativeSelect.svelte';
 
 	export let title = '';
 	export let message = '';
 
-	export let cancelLabel = $i18n.t('Cancel');
-	export let confirmLabel = $i18n.t('Confirm');
+	export let cancelLabel: string | undefined = undefined;
+	export let confirmLabel: string | undefined = undefined;
+	export let confirmFirst = false;
+	export let primaryAction: 'confirm' | 'cancel' = 'confirm';
 
 	export let onConfirm = () => {};
 
 	export let input = false;
 	export let inputPlaceholder = '';
 	export let inputValue = '';
+	export let inputType = '';
+	export let inputOptions: ({ label?: string; value: string } | string)[] = [];
+
+	let _inputValue = inputValue;
 
 	export let show = false;
 
@@ -29,23 +39,56 @@
 		init();
 	}
 
+	let backdropClick = false;
 	let modalElement = null;
 	let mounted = false;
 
 	let focusTrap: FocusTrap.FocusTrap | null = null;
+	let returnFocusTarget: HTMLElement | null = null;
+
+	const handleFocusOutside = (event: FocusEvent) => {
+		if (
+			event.target instanceof HTMLElement &&
+			!modalElement?.contains(event.target) &&
+			!event.target.closest('[role="menu"], [role="listbox"]')
+		) {
+			returnFocusTarget = event.target;
+		}
+	};
+
+	const getReturnFocus = (previous: HTMLElement | SVGElement) =>
+		previous.isConnected ? previous : (returnFocusTarget ?? previous);
+
+	let previousOverflow: string | null = null;
+	const restoreOverflow = () => {
+		if (previousOverflow !== null) {
+			document.body.style.overflow = previousOverflow;
+			previousOverflow = null;
+		}
+	};
 
 	const init = () => {
-		inputValue = '';
+		_inputValue = inputValue;
 	};
 
 	const handleKeyDown = (event: KeyboardEvent) => {
-		if (event.key === 'Escape') {
-			console.log('Escape');
-			show = false;
+		if (event.isComposing || event.keyCode === 229) return;
+		if (
+			event.key === 'Escape' ||
+			($settings?.keyboardShortcuts !== false && matchKeybinding(event) === Shortcut.CLOSE_MODAL)
+		) {
+			cancelHandler();
 		}
 
 		if (event.key === 'Enter') {
-			console.log('Enter');
+			// let the focused control act on Enter itself
+			const target = event.target;
+			if (target instanceof Element && target.closest('a, button, textarea')) {
+				return;
+			}
+
+			event.preventDefault();
+			event.stopPropagation();
 			confirmHandler();
 		}
 	};
@@ -54,7 +97,12 @@
 		show = false;
 		await tick();
 		await onConfirm();
-		dispatch('confirm', inputValue);
+		dispatch('confirm', _inputValue);
+	};
+
+	const cancelHandler = () => {
+		show = false;
+		dispatch('cancel');
 	};
 
 	onMount(() => {
@@ -64,23 +112,30 @@
 	$: if (mounted) {
 		if (show && modalElement) {
 			document.body.appendChild(modalElement);
-			focusTrap = FocusTrap.createFocusTrap(modalElement);
+			returnFocusTarget = null;
+			focusTrap = FocusTrap.createFocusTrap(modalElement, { setReturnFocus: getReturnFocus });
 			focusTrap.activate();
 
 			window.addEventListener('keydown', handleKeyDown);
+			window.addEventListener('focusin', handleFocusOutside, true);
+			previousOverflow = document.body.style.overflow;
 			document.body.style.overflow = 'hidden';
 		} else if (modalElement) {
 			focusTrap.deactivate();
 
 			window.removeEventListener('keydown', handleKeyDown);
+			window.removeEventListener('focusin', handleFocusOutside, true);
 			document.body.removeChild(modalElement);
 
-			document.body.style.overflow = 'unset';
+			restoreOverflow();
 		}
 	}
 
 	onDestroy(() => {
 		show = false;
+		restoreOverflow();
+		window.removeEventListener('keydown', handleKeyDown);
+		window.removeEventListener('focusin', handleFocusOutside, true);
 		if (focusTrap) {
 			focusTrap.deactivate();
 		}
@@ -95,21 +150,33 @@
 	<!-- svelte-ignore a11y-no-static-element-interactions -->
 	<div
 		bind:this={modalElement}
-		class=" fixed top-0 right-0 left-0 bottom-0 bg-black/60 w-full h-screen max-h-[100dvh] flex justify-center z-99999999 overflow-hidden overscroll-contain"
+		class="modal fixed top-0 end-0 start-0 bottom-0 bg-base-1000/60 w-full h-screen max-h-[100dvh] flex justify-center z-99999999 overflow-hidden overscroll-contain"
 		in:fade={{ duration: 10 }}
-		on:mousedown={() => {
-			show = false;
+		on:mousedown|capture={(e) => {
+			backdropClick = e.button === 0 && e.target === e.currentTarget;
+		}}
+		on:mouseup|capture={(e) => {
+			backdropClick =
+				backdropClick && document.elementFromPoint(e.clientX, e.clientY) === e.currentTarget;
+		}}
+		on:click|self={() => {
+			if (backdropClick) cancelHandler();
+			backdropClick = false;
 		}}
 	>
 		<div
-			class=" m-auto max-w-full w-[32rem] mx-2 bg-white/95 dark:bg-gray-950/95 backdrop-blur-sm rounded-4xl max-h-[100dvh] shadow-3xl border border-white dark:border-gray-900"
+			role="dialog"
+			aria-modal="true"
+			aria-label={title !== '' ? title : $i18n.t('Confirm your action')}
+			tabindex="-1"
+			class="m-auto max-w-full w-[32rem] mx-2 bg-base-0 dark:bg-base-950 rounded-3xl max-h-[100dvh] overflow-y-auto scrollbar-hidden shadow-3xl border border-base-0 dark:border-base-900"
 			in:flyAndScale
 			on:mousedown={(e) => {
 				e.stopPropagation();
 			}}
 		>
-			<div class="px-[1.75rem] py-6 flex flex-col">
-				<div class=" text-lg font-medium dark:text-gray-200 mb-2.5">
+			<div class="px-5 py-5 flex flex-col">
+				<div class="text-sm font-medium dark:text-base-200 mb-2.5">
 					{#if title !== ''}
 						{title}
 					{:else}
@@ -118,46 +185,65 @@
 				</div>
 
 				<slot>
-					<div class=" text-sm text-gray-500 flex-1">
+					<div class=" text-sm text-base-500 flex-1">
 						{#if message !== ''}
-							{@const html = DOMPurify.sanitize(marked.parse(message))}
+							{@const html = DOMPurify.sanitize(marked.parse(message, { async: false }))}
 							{@html html}
 						{:else}
 							{$i18n.t('This action cannot be undone. Do you wish to continue?')}
 						{/if}
 
 						{#if input}
-							<textarea
-								bind:value={inputValue}
-								placeholder={inputPlaceholder ? inputPlaceholder : $i18n.t('Enter your message')}
-								class="w-full mt-2 rounded-lg px-4 py-2 text-sm dark:text-gray-300 dark:bg-gray-900 outline-hidden resize-none"
-								rows="3"
-								required
-							/>
+							{#if inputType === 'password'}
+								<div
+									class="w-full mt-2 rounded-lg px-4 py-2 text-sm dark:text-base-300 dark:bg-base-900"
+								>
+									<SensitiveInput
+										id="event-confirm-input"
+										placeholder={inputPlaceholder
+											? inputPlaceholder
+											: $i18n.t('Enter your message')}
+										bind:value={_inputValue}
+										required={true}
+									/>
+								</div>
+							{:else if inputType === 'select' && inputOptions.length}
+								<NativeSelect
+									className="w-full mt-2 rounded-lg py-2 px-4 text-sm dark:text-base-300 dark:bg-base-900 outline-hidden"
+									bind:value={_inputValue}
+									options={inputOptions}
+									placeholder={inputPlaceholder ? inputPlaceholder : $i18n.t('Select an option')}
+									required
+								/>
+							{:else}
+								<textarea
+									bind:value={_inputValue}
+									aria-label={inputPlaceholder ? inputPlaceholder : $i18n.t('Enter your message')}
+									placeholder={inputPlaceholder ? inputPlaceholder : $i18n.t('Enter your message')}
+									class="w-full mt-2 rounded-lg px-4 py-2 text-sm dark:text-base-300 dark:bg-base-900 outline-hidden resize-none"
+									rows="3"
+									required
+								/>
+							{/if}
 						{/if}
 					</div>
 				</slot>
 
-				<div class="mt-6 flex justify-between gap-1.5">
-					<button
-						class="text-sm bg-gray-100 hover:bg-gray-200 text-gray-800 dark:bg-gray-850 dark:hover:bg-gray-800 dark:text-white font-medium w-full py-2 rounded-3xl transition"
-						on:click={() => {
-							show = false;
-							dispatch('cancel');
-						}}
-						type="button"
-					>
-						{cancelLabel}
-					</button>
-					<button
-						class="text-sm bg-gray-900 hover:bg-gray-850 text-gray-100 dark:bg-gray-100 dark:hover:bg-white dark:text-gray-800 font-medium w-full py-2 rounded-3xl transition"
-						on:click={() => {
-							confirmHandler();
-						}}
-						type="button"
-					>
-						{confirmLabel}
-					</button>
+				<div class="mt-5 flex justify-between gap-1.5">
+					{#each confirmFirst ? ['confirm', 'cancel'] : ['cancel', 'confirm'] as action (action)}
+						<button
+							class="flex h-7 w-full items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 {action ===
+							primaryAction
+								? 'bg-base-900 text-base-0 hover:bg-base-1000 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0'
+								: 'bg-base-100 hover:bg-base-100/70 text-base-800 dark:bg-base-850 dark:hover:bg-base-850/60 dark:text-base-0'}"
+							on:click={action === 'confirm' ? confirmHandler : cancelHandler}
+							type="button"
+						>
+							{action === 'confirm'
+								? (confirmLabel ?? $i18n.t('Confirm'))
+								: (cancelLabel ?? $i18n.t('Cancel'))}
+						</button>
+					{/each}
 				</div>
 			</div>
 		</div>

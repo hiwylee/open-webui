@@ -1,26 +1,35 @@
 <script lang="ts">
-	import dayjs from 'dayjs';
 	import { onMount, tick, getContext } from 'svelte';
 	import { createEventDispatcher } from 'svelte';
 
-	import { mobile, models, settings } from '$lib/stores';
+	import { mobile, settings, visibleControls } from '$lib/stores';
+	import { modelNameFromId } from '$lib/utils/machines';
 
 	import { generateMoACompletion } from '$lib/apis';
 	import { updateChatById } from '$lib/apis/chats';
 	import { createOpenAITextStream } from '$lib/apis/streaming';
 
 	import ResponseMessage from './ResponseMessage.svelte';
+	import { getOutputText } from './structuredOutput';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Merge from '$lib/components/icons/Merge.svelte';
 
 	import Markdown from './Markdown.svelte';
 	import Name from './Name.svelte';
 	import Skeleton from './Skeleton.svelte';
-	import localizedFormat from 'dayjs/plugin/localizedFormat';
 	import ProfileImage from './ProfileImage.svelte';
 	import { WEBUI_BASE_URL } from '$lib/constants';
-	const i18n = getContext('i18n');
-	dayjs.extend(localizedFormat);
+	import equal from 'fast-deep-equal';
+	import {
+		formatMessageTimestamp,
+		formatMessageTimestampFull,
+		getDeepestChildId
+	} from '$lib/utils';
+	import { getChatContext } from '$lib/components/chat/context';
+
+	const { models } = getChatContext();
+	const exporting = getContext('exporting');
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
 	export let chatId;
 	export let history;
@@ -29,6 +38,10 @@
 
 	export let isLastMessage;
 	export let readOnly = false;
+	export let writeAccess = false;
+	export let allowDelete = true;
+	export let allowToolApproval: boolean = false;
+	export let compactPreview = false;
 	export let editCodeBlock = true;
 
 	export let setInputText: Function = () => {};
@@ -46,10 +59,15 @@
 	export let mergeResponses: Function;
 
 	export let addMessages: Function;
+	export let onToolCallResolved: Function = () => {};
+	export let forkHandler: Function | null = null;
 
 	export let triggerScroll: Function;
 
 	export let topPadding = false;
+	export let onInsertToNote: ((content: string) => void) | null = null;
+	export let onOpenPreview: ((code?: string) => void) | null = null;
+	export let onOpenPath: ((path: string, modelId?: string) => void) | null = null;
 
 	const dispatch = createEventDispatcher();
 
@@ -60,10 +78,15 @@
 
 	let selectedModelIdx = null;
 
-	let message = JSON.parse(JSON.stringify(history.messages[messageId]));
+	let message = structuredClone(history.messages[messageId]);
 	$: if (history.messages) {
-		if (JSON.stringify(message) !== JSON.stringify(history.messages[messageId])) {
-			message = JSON.parse(JSON.stringify(history.messages[messageId]));
+		const source = history.messages[messageId];
+		if (source) {
+			if (message.content !== source.content || message.done !== source.done) {
+				message = structuredClone(source);
+			} else if (!equal(message, source)) {
+				message = structuredClone(source);
+			}
 		}
 	}
 
@@ -71,22 +94,15 @@
 		// Clamp messageIdx to ensure it's within valid range
 		groupedMessageIdsIdx[modelIdx] = Math.max(
 			0,
-			Math.min(messageIdx, groupedMessageIds[modelIdx].messageIds.length - 1)
+			Math.min(Math.round(messageIdx), groupedMessageIds[modelIdx].messageIds.length - 1)
 		);
 
 		// Get the messageId at the specified index
 		let messageId = groupedMessageIds[modelIdx].messageIds[groupedMessageIdsIdx[modelIdx]];
 		console.log(messageId);
 
-		// Traverse the branch to find the deepest child message
-		let messageChildrenIds = history.messages[messageId].childrenIds;
-		while (messageChildrenIds.length !== 0) {
-			messageId = messageChildrenIds.at(-1);
-			messageChildrenIds = history.messages[messageId].childrenIds;
-		}
-
 		// Update the current message ID in history
-		history.currentId = messageId;
+		history.currentId = getDeepestChildId(history, messageId);
 
 		// Await UI updates
 		await tick();
@@ -102,14 +118,7 @@
 		let messageId = groupedMessageIds[modelIdx].messageIds[groupedMessageIdsIdx[modelIdx]];
 		console.log(messageId);
 
-		let messageChildrenIds = history.messages[messageId].childrenIds;
-
-		while (messageChildrenIds.length !== 0) {
-			messageId = messageChildrenIds.at(-1);
-			messageChildrenIds = history.messages[messageId].childrenIds;
-		}
-
-		history.currentId = messageId;
+		history.currentId = getDeepestChildId(history, messageId);
 
 		await tick();
 		await updateChat();
@@ -125,14 +134,7 @@
 		let messageId = groupedMessageIds[modelIdx].messageIds[groupedMessageIdsIdx[modelIdx]];
 		console.log(messageId);
 
-		let messageChildrenIds = history.messages[messageId].childrenIds;
-
-		while (messageChildrenIds.length !== 0) {
-			messageId = messageChildrenIds.at(-1);
-			messageChildrenIds = history.messages[messageId].childrenIds;
-		}
-
-		history.currentId = messageId;
+		history.currentId = getDeepestChildId(history, messageId);
 
 		await tick();
 		await updateChat();
@@ -199,13 +201,7 @@
 
 	const onGroupClick = async (_messageId, modelIdx) => {
 		if (messageId != _messageId) {
-			let currentMessageId = _messageId;
-			let messageChildrenIds = history.messages[currentMessageId].childrenIds;
-			while (messageChildrenIds.length !== 0) {
-				currentMessageId = messageChildrenIds.at(-1);
-				messageChildrenIds = history.messages[currentMessageId].childrenIds;
-			}
-			history.currentId = currentMessageId;
+			history.currentId = getDeepestChildId(history, _messageId);
 			selectedModelIdx = modelIdx;
 
 			// await tick();
@@ -219,7 +215,8 @@
 			const { messageIds } = groupedMessageIds[modelIdx];
 			const messageId = messageIds[groupedMessageIdsIdx[modelIdx]];
 
-			return history.messages[messageId].content;
+			const message = history.messages[messageId];
+			return getOutputText(message?.output) || message?.content || '';
 		});
 		mergeResponses(messageId, responses, chatId);
 	};
@@ -243,11 +240,18 @@
 			class="flex snap-x snap-mandatory overflow-x-auto scrollbar-hidden"
 			id="responses-container-{chatId}-{parentMessage.id}"
 		>
-			{#if $settings?.displayMultiModelResponsesInTabs ?? false}
+			{#if !exporting && ($settings?.displayMultiModelResponsesInTabs ?? false)}
 				<div class="w-full">
-					<div class=" flex w-full mb-4.5 border-b border-gray-200 dark:border-gray-850">
+					<div
+						class=" flex w-full mb-4.5 border-b border-base-200 dark:border-base-850 {compactPreview
+							? 'hidden'
+							: ''}"
+					>
 						<div
-							class="flex gap-2 scrollbar-none overflow-x-auto w-fit text-center font-medium bg-transparent pt-1 text-sm"
+							class="flex gap-2 scrollbar-none overflow-x-auto w-fit text-center font-normal bg-transparent pt-1 text-sm"
+							on:wheel|preventDefault={(e) => {
+								e.currentTarget.scrollLeft += e.deltaY;
+							}}
 						>
 							{#each Object.keys(groupedMessageIds) as modelIdx}
 								{#if groupedMessageIdsIdx[modelIdx] !== undefined && (groupedMessageIds[modelIdx]?.messageIds ?? []).length > 0}
@@ -257,11 +261,13 @@
 									{@const _messageId =
 										groupedMessageIds[modelIdx].messageIds[groupedMessageIdsIdx[modelIdx]]}
 
-									{@const model = $models.find((m) => m.id === history.messages[_messageId]?.model)}
+									{@const model = ($models ?? []).find(
+										(m) => m.id === history.messages[_messageId]?.model
+									)}
 
 									<button
 										class="min-w-fit {selectedModelIdx == modelIdx
-											? ' dark:border-gray-300 '
+											? ' dark:border-base-300 '
 											: ' opacity-35 border-transparent'} pb-1.5 px-2.5 transition border-b-2"
 										on:click={async () => {
 											if (selectedModelIdx != modelIdx) {
@@ -273,7 +279,9 @@
 									>
 										<div class="flex items-center gap-1.5">
 											<div class="-translate-y-[1px]">
-												{model ? `${model.name}` : history.messages[_messageId]?.model}
+												{model
+													? `${model.name}`
+													: modelNameFromId(history.messages[_messageId]?.model ?? '')}
 											</div>
 										</div>
 									</button>
@@ -311,8 +319,15 @@
 											groupedMessageIds[selectedModelIdx].messageIds.length - 1;
 									}}
 									{addMessages}
+									{onToolCallResolved}
+									{forkHandler}
 									{readOnly}
+									{compactPreview}
 									{topPadding}
+									{onInsertToNote}
+									{onOpenPreview}
+									{onOpenPath}
+									{writeAccess}
 								/>
 							{/if}
 						{/key}
@@ -321,21 +336,33 @@
 			{:else}
 				{#each Object.keys(groupedMessageIds) as modelIdx}
 					{#if groupedMessageIdsIdx[modelIdx] !== undefined && groupedMessageIds[modelIdx].messageIds.length > 0}
-						<!-- svelte-ignore a11y-no-static-element-interactions -->
-						<!-- svelte-ignore a11y-click-events-have-key-events -->
+						<!-- svelte-ignore a11y-no-noninteractive-tabindex -->
+						<!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
 						{@const _messageId =
 							groupedMessageIds[modelIdx].messageIds[groupedMessageIdsIdx[modelIdx]]}
 
 						<div
-							class=" snap-center w-full max-w-full m-1 border {history.messages[messageId]
-								?.modelIdx == modelIdx
-								? `bg-gray-50 dark:bg-gray-850 border-gray-100 dark:border-gray-800 border-2 ${
-										$mobile ? 'min-w-full' : 'min-w-80'
-									}`
-								: `border-gray-100/30 dark:border-gray-850/30 border-dashed ${
-										$mobile ? 'min-w-full' : 'min-w-80'
-									}`} transition-all p-5 rounded-2xl"
+							role="group"
+							tabindex="0"
+							aria-label={modelNameFromId(history.messages[_messageId]?.model ?? '')}
+							aria-current={history.messages[messageId]?.modelIdx == modelIdx ? 'true' : undefined}
+							class="snap-center w-full max-w-full transition-all {compactPreview
+								? ''
+								: `m-1 border p-5 rounded-2xl ${
+										history.messages[messageId]?.modelIdx == modelIdx
+											? `bg-base-50 dark:bg-base-850 border-base-100 dark:border-base-800 border-2 ${
+													$mobile ? 'min-w-full' : 'min-w-80'
+												}`
+											: `border-base-100/30 dark:border-base-850/30 border-dashed ${
+													$mobile ? 'min-w-full' : 'min-w-80'
+												}`
+									}`}"
 							on:click={async () => {
+								onGroupClick(_messageId, modelIdx);
+							}}
+							on:keydown={(e) => {
+								if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+								e.preventDefault();
 								onGroupClick(_messageId, modelIdx);
 							}}
 						>
@@ -357,6 +384,8 @@
 										{saveMessage}
 										{rateMessage}
 										{deleteMessage}
+										{allowDelete}
+										{allowToolApproval}
 										{actionMessage}
 										{submitMessage}
 										{continueResponse}
@@ -367,9 +396,16 @@
 												groupedMessageIds[modelIdx].messageIds.length - 1;
 										}}
 										{addMessages}
+										{onToolCallResolved}
+										{forkHandler}
 										{readOnly}
+										{compactPreview}
 										{editCodeBlock}
 										{topPadding}
+										{onInsertToNote}
+										{onOpenPreview}
+										{onOpenPath}
+										{writeAccess}
 									/>
 								{/if}
 							{/key}
@@ -379,7 +415,7 @@
 			{/if}
 		</div>
 
-		{#if !readOnly}
+		{#if !compactPreview && !readOnly}
 			{#if !Object.keys(groupedMessageIds).find((modelIdx) => {
 				const { messageIds } = groupedMessageIds[modelIdx];
 				const _messageId = messageIds[groupedMessageIdsIdx[modelIdx]];
@@ -390,39 +426,53 @@
 						{#if history.messages[messageId]?.merged?.status}
 							{@const message = history.messages[messageId]?.merged}
 
-							<div class="w-full rounded-xl pl-5 pr-2 py-2 mt-2">
+							<div class="w-full rounded-xl ps-5 pe-2 py-2 mt-2">
 								<Name>
 									{$i18n.t('Merged Response')}
-
-									{#if message.timestamp}
-										<span
-											class=" self-center invisible group-hover:visible text-gray-400 text-xs font-medium uppercase ml-0.5 -mt-0.5"
-										>
-											{dayjs(message.timestamp * 1000).format('LT')}
-										</span>
-									{/if}
 								</Name>
 
-								<div class="mt-1 markdown-prose w-full min-w-full">
+								<div class="mt-1 w-full min-w-full">
 									{#if (message?.content ?? '') === ''}
 										<Skeleton />
 									{:else}
-										<Markdown id={`merged`} content={message.content ?? ''} />
+										<div class="markdown-prose">
+											<Markdown id={`merged`} content={message.content ?? ''} />
+										</div>
 									{/if}
 								</div>
+
+								{#if message.timestamp}
+									<div
+										class="mt-0.5 flex justify-start whitespace-nowrap text-base-600 dark:text-base-500"
+									>
+										<Tooltip
+											className="flex self-center"
+											content={formatMessageTimestampFull(message.timestamp * 1000, $i18n.language)}
+											placement="bottom"
+										>
+											<time
+												datetime={new Date(message.timestamp * 1000).toISOString()}
+												class="hover-reveal ms-1 shrink-0 whitespace-nowrap text-[0.6875rem] tabular-nums text-base-400 dark:text-base-600 select-none"
+											>
+												{formatMessageTimestamp(message.timestamp * 1000, $i18n.language)}
+											</time>
+										</Tooltip>
+									</div>
+								{/if}
 							</div>
 						{/if}
 					</div>
 
-					{#if isLastMessage}
-						<div class=" shrink-0 text-gray-600 dark:text-gray-500 mt-1">
+					{#if isLastMessage && $visibleControls['chat.merge']}
+						<div class=" shrink-0 text-base-600 dark:text-base-500 mt-1">
 							<Tooltip content={$i18n.t('Merge Responses')} placement="bottom">
 								<button
+									aria-label={$i18n.t('Merge Responses')}
 									type="button"
 									id="merge-response-button"
 									class="{true
 										? 'visible'
-										: 'invisible group-hover:visible'} p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded-lg dark:hover:text-white hover:text-black transition"
+										: 'hover-reveal'} p-1 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-lg dark:hover:text-base-0 hover:text-base-1000 transition"
 									on:click={() => {
 										mergeResponsesHandler();
 									}}
