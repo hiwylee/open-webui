@@ -75,7 +75,7 @@ class OAuthSessionTable:
         try:
             self.fernet = Fernet(self.encryption_key)
         except Exception as e:
-            log.error(f'Error initializing Fernet with provided key: {e}')
+            log.error(f'Error initializing Fernet with provided key: {type(e).__name__}')
             raise
 
     def _encrypt_token(self, token) -> str:
@@ -85,7 +85,7 @@ class OAuthSessionTable:
             encrypted = self.fernet.encrypt(token_json.encode()).decode()
             return encrypted
         except Exception as e:
-            log.error(f'Error encrypting tokens: {e}')
+            log.error(f'Error encrypting tokens: {type(e).__name__}')
             raise
 
     def _decrypt_token(self, token: str):
@@ -94,7 +94,7 @@ class OAuthSessionTable:
             decrypted = self.fernet.decrypt(token.encode()).decode()
             return JSONCodec.loads(decrypted)
         except Exception as e:
-            log.error(f'Error decrypting tokens: {type(e).__name__}: {e}')
+            log.error(f'Error decrypting tokens: {type(e).__name__}')
             raise
 
     async def create_session(
@@ -140,7 +140,7 @@ class OAuthSessionTable:
                 else:
                     return None
         except Exception as e:
-            log.error(f'Error creating OAuth session: {e}')
+            log.error(f'Error creating OAuth session: {type(e).__name__}')
             return None
 
     async def get_session_ids(self, user_id: str, provider: str, *, db: AsyncSession | None = None) -> set[str]:
@@ -199,7 +199,7 @@ class OAuthSessionTable:
         except Exception as e:
             if raise_errors:
                 raise
-            log.error(f'Error getting OAuth session by ID: {e}')
+            log.error(f'Error getting OAuth session by ID: {type(e).__name__}')
             return None
 
     async def get_session_by_id_and_user_id(
@@ -223,7 +223,7 @@ class OAuthSessionTable:
 
                 return None
         except Exception as e:
-            log.error(f'Error getting OAuth session by ID: {e}')
+            log.error(f'Error getting OAuth session by ID: {type(e).__name__}')
             return None
 
     async def get_session_by_provider_and_user_id(
@@ -251,7 +251,7 @@ class OAuthSessionTable:
 
                 return None
         except Exception as e:
-            log.error(f'Error getting OAuth session by provider and user ID: {e}')
+            log.error(f'Error getting OAuth session by provider and user ID: {type(e).__name__}')
             return None
 
     async def get_sessions_by_user_id(self, user_id: str, db: Optional[AsyncSession] = None) -> List[OAuthSessionModel]:
@@ -277,7 +277,7 @@ class OAuthSessionTable:
                         )
                     except Exception as e:
                         log.warning(
-                            f'Skipping OAuth session {session.id} due to decryption failure, deleting corrupted session: {type(e).__name__}: {e}'
+                            f'Skipping OAuth session {session.id} due to decryption failure, deleting corrupted session: {type(e).__name__}'
                         )
                         await db.execute(delete(OAuthSession).filter_by(id=session.id))
                         await db.commit()
@@ -285,7 +285,7 @@ class OAuthSessionTable:
                 return results
 
         except Exception as e:
-            log.error(f'Error getting OAuth sessions by user ID: {e}')
+            log.error(f'Error getting OAuth sessions by user ID: {type(e).__name__}')
             return []
 
     async def update_session_by_id(
@@ -322,7 +322,7 @@ class OAuthSessionTable:
 
                 return None
         except Exception as e:
-            log.error(f'Error updating OAuth session tokens: {e}')
+            log.error(f'Error updating OAuth session tokens: {type(e).__name__}')
             return None
 
     async def delete_session_by_id(self, session_id: str, db: Optional[AsyncSession] = None) -> bool:
@@ -333,7 +333,7 @@ class OAuthSessionTable:
                 await db.commit()
                 return result.rowcount > 0
         except Exception as e:
-            log.error(f'Error deleting OAuth session: {e}')
+            log.error(f'Error deleting OAuth session: {type(e).__name__}')
             return False
 
     async def delete_sessions_by_user_id(self, user_id: str, db: Optional[AsyncSession] = None) -> bool:
@@ -344,7 +344,7 @@ class OAuthSessionTable:
                 await db.commit()
                 return True
         except Exception as e:
-            log.error(f'Error deleting OAuth sessions by user ID: {e}')
+            log.error(f'Error deleting OAuth sessions by user ID: {type(e).__name__}')
             return False
 
     async def delete_sessions_by_user_id_and_provider(
@@ -357,7 +357,7 @@ class OAuthSessionTable:
                 await db.commit()
                 return result.rowcount > 0
         except Exception as e:
-            log.error(f'Error deleting OAuth sessions for user {user_id} and provider {provider}: {e}')
+            log.error(f'Error deleting OAuth sessions for user {user_id} and provider {provider}: {type(e).__name__}')
             return False
 
     async def delete_sessions_by_provider(self, provider: str, db: Optional[AsyncSession] = None) -> bool:
@@ -368,7 +368,7 @@ class OAuthSessionTable:
                 await db.commit()
                 return True
         except Exception as e:
-            log.error(f'Error deleting OAuth sessions by provider {provider}: {e}')
+            log.error(f'Error deleting OAuth sessions by provider {provider}: {type(e).__name__}')
             return False
 
 

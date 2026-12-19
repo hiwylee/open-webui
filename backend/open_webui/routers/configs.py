@@ -46,7 +46,16 @@ from open_webui.utils.tools import (
     set_machines,
     set_tool_servers,
 )
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 router = APIRouter()
 
@@ -312,10 +321,12 @@ async def register_oauth_client(
             'oauth_client_info': encrypt_data(oauth_client_info.model_dump(mode='json')),
         }
     except Exception as e:
-        log.debug('Failed to register OAuth client: %s', e)
+        # The type parameter shadows the builtin. Validation errors quote their input, such as a client secret.
+        error = e.__class__.__name__
+        log.debug('Failed to register OAuth client: %s', error)
         raise HTTPException(
             status_code=400,
-            detail=f'Failed to register OAuth client: {e}',
+            detail=f'Failed to register OAuth client: {error if isinstance(e, ValidationError) else e}',
         )
 
 
@@ -395,7 +406,7 @@ async def set_tool_servers_config(
                     log.debug(
                         'Failed to add OAuth client for MCP tool server %s: %s',
                         server_id,
-                        f'{type(e).__name__}: {e}' if str(e) else type(e).__name__,
+                        type(e).__name__,
                     )
                     continue
 

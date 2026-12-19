@@ -99,7 +99,7 @@ class OpenGaussClient(VectorDBBase):
 
             self.session = ScopedSession
         else:
-            engine_kwargs = {'pool_pre_ping': True, 'dialect': OpenGaussDialect()}
+            engine_kwargs = {'pool_pre_ping': True, 'hide_parameters': True, 'dialect': OpenGaussDialect()}
 
             if isinstance(OPENGAUSS_POOL_SIZE, int) and OPENGAUSS_POOL_SIZE > 0:
                 engine_kwargs.update(

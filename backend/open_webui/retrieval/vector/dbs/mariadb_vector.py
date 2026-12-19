@@ -126,11 +126,12 @@ class MariaDBVectorClient(VectorDBBase):
                     pool_recycle=MARIADB_VECTOR_POOL_RECYCLE,
                     pool_pre_ping=True,
                     poolclass=QueuePool,
+                    hide_parameters=True,
                 )
             else:
-                self.engine = create_engine(self.db_url, pool_pre_ping=True, poolclass=NullPool)
+                self.engine = create_engine(self.db_url, pool_pre_ping=True, poolclass=NullPool, hide_parameters=True)
         else:
-            self.engine = create_engine(self.db_url, pool_pre_ping=True)
+            self.engine = create_engine(self.db_url, pool_pre_ping=True, hide_parameters=True)
         self._init_schema()
         self._check_vector_length()
 

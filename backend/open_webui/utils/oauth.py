@@ -1772,6 +1772,7 @@ class OAuthManager(OAuthSessionRefresher):
                     token_endpoint,
                     data=refresh_data,
                     headers=refresh_headers,
+                    allow_redirects=False,
                     ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 ) as r:
                     if r.status == 200:
@@ -2075,10 +2076,7 @@ class OAuthManager(OAuthSessionRefresher):
                         try:
                             return validate_image_url(prefix + base64_encoded_picture)
                         except ValueError:
-                            log.warning(
-                                f'Rejected OAuth profile picture from {picture_url}: '
-                                f'MIME {upstream_mime!r} is not allowed'
-                            )
+                            log.warning(f'Rejected OAuth profile picture: MIME {upstream_mime!r} is not allowed')
                             return None
                     else:
                         log.warning('Failed to fetch profile picture')

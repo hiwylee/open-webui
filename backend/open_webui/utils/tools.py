@@ -183,7 +183,7 @@ async def build_tool_server_headers(
             if oauth_token:
                 headers.update(bearer_auth_header(oauth_token.get('access_token', '')))
         except Exception as e:
-            log.error(f'Error getting OAuth token: {e}')
+            log.error(f'Error getting OAuth token: {type(e).__name__}')
 
     # Interpolate template vars in custom connection headers
     connection_headers = connection.get('headers', None)

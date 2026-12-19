@@ -547,6 +547,93 @@ class MetadataRegression(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertEqual(manager._picture_token('idp', url, MARKER), MARKER if sent else None, url)
 
+    async def test_token_requests_do_not_follow_redirects(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from open_webui.routers import auths
+
+        received = []
+
+        async def redirect(_):
+            raise web.HTTPTemporaryRedirect('/elsewhere')
+
+        async def elsewhere(request):
+            received.append(await request.text())
+            return web.json_response({'access_token': 'new', 'active': True, 'client_id': 'c'})
+
+        async def metadata(_):
+            return web.json_response({'token_endpoint': str(server.make_url('/token'))})
+
+        app = web.Application()
+        app.router.add_get('/metadata', metadata)
+        app.router.add_post('/token', redirect)
+        app.router.add_post('/elsewhere', elsewhere)
+        async with TestServer(app) as server:
+            client = SimpleNamespace(
+                client_id='c',
+                client_secret=MARKER,
+                client_kwargs={},
+                load_server_metadata=AsyncMock(return_value={'introspection_endpoint': str(server.make_url('/token'))}),
+            )
+            manager = object.__new__(oauth.OAuthManager)
+            manager.get_client = Mock(return_value=client)
+            manager.get_server_metadata_url = Mock(return_value=str(server.make_url('/metadata')))
+            session = SimpleNamespace(id='s', provider='idp', token={'refresh_token': MARKER})
+            with patch.object(oauth, 'get_oauth_runtime_config', AsyncMock(return_value=SimpleNamespace())):
+                self.assertIsNone(await manager._perform_token_refresh(session))
+            self.assertIsNone(await auths.get_token_client_id(client, MARKER))
+        self.assertEqual(received, [])
+
+    async def test_oauth_errors_hide_values(self):
+        from open_webui.models.oauth_sessions import OAuthSessions, log as session_log
+        from open_webui.routers import auths, configs
+
+        with patch.object(OAuthSessions, 'fernet', Mock(encrypt=Mock(side_effect=RuntimeError(MARKER)))):
+            with self.assertLogs(session_log, 'ERROR') as logs, self.assertRaises(RuntimeError):
+                OAuthSessions._encrypt_token({})
+        self.assertNotIn(MARKER, str(logs.output))
+
+        client = SimpleNamespace(load_server_metadata=AsyncMock(side_effect=RuntimeError(MARKER)))
+        with self.assertLogs(auths.log, 'WARNING') as logs:
+            self.assertIsNone(await auths.get_token_client_id(client, 'token'))
+        self.assertNotIn(MARKER, str(logs.output))
+
+        # Pydantic puts the rejected input, such as a client secret, in its message.
+        def invalid(*_, **__):
+            oauth.OAuthClientInformationFull.model_validate({'client_secret': [MARKER]})
+
+        form = SimpleNamespace(
+            client_id='c', url='u', oauth_server_url=None, client_secret='s', oauth_scope=None, auth_type=None
+        )
+        with (
+            patch.object(configs, 'get_oauth_client_info_with_static_credentials', AsyncMock(side_effect=invalid)),
+            self.assertLogs(configs.log, 'DEBUG') as logs,
+            self.assertRaises(HTTPException) as error,
+        ):
+            await configs.register_oauth_client(Mock(), form, type='mcp', user=Mock())
+        self.assertNotIn(MARKER, str(logs.output) + error.exception.detail)
+
+    def test_vector_engines_hide_parameters(self):
+        import importlib
+
+        for name, client, url in (
+            ('pgvector', 'PgvectorClient', 'PGVECTOR_DB_URL'),
+            ('opengauss', 'OpenGaussClient', 'OPENGAUSS_DB_URL'),
+            ('mariadb_vector', 'MariaDBVectorClient', 'MARIADB_VECTOR_DB_URL'),
+        ):
+            with self.subTest(name):
+                module = importlib.import_module(f'open_webui.retrieval.vector.dbs.{name}')
+                prefix = url.removesuffix('DB_URL')
+                for size in (None, 0, 1):
+                    with (
+                        patch.object(module, url, 'mariadb+mariadbconnector://localhost/x'),
+                        patch.object(module, f'{prefix}POOL_SIZE', size),
+                        patch.object(module, 'create_engine', side_effect=InterruptedError) as create,
+                        self.assertRaises(InterruptedError),
+                    ):
+                        getattr(module, client)()
+                    self.assertIs(create.call_args.kwargs.get('hide_parameters'), True)
+
     async def test_picture_download_limit(self):
         async def chunks(_):
             for chunk in (b'12', b'34', b'56'):

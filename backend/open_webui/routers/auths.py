@@ -1675,6 +1675,7 @@ async def get_token_client_id(client, token: str) -> str | None:
                 headers={
                     'Authorization': encode_basic_auth(client.client_id, client.client_secret or '', encoding='latin1')
                 },
+                allow_redirects=False,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
             ) as r:
                 if r.status != 200:
@@ -1688,7 +1689,7 @@ async def get_token_client_id(client, token: str) -> str | None:
 
         return introspection.get('client_id')
     except Exception as e:
-        log.warning(f'Token introspection failed: {e}')
+        log.warning(f'Token introspection failed: {type(e).__name__}')
         return None
 
 
@@ -1760,7 +1761,7 @@ async def token_exchange(
                 detail='Invalid token or unable to fetch user info',
             )
     except Exception as e:
-        log.warning(f'Token exchange failed for provider {provider}: {e}')
+        log.warning(f'Token exchange failed for provider {provider}: {type(e).__name__}')
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail='Invalid token or unable to validate with provider',
@@ -1834,7 +1835,7 @@ async def token_exchange(
     try:
         token_claims = jwt.decode(form_data.token, options={'verify_signature': False})
     except jwt.PyJWTError as e:
-        log.debug('Token exchange: cannot decode token claims: %s', e)
+        log.debug('Token exchange: cannot decode token claims: %s', type(e).__name__)
 
     user = await oauth_manager.update_user_role_from_oauth(
         request=request,
